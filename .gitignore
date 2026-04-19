@@ -23,6 +23,8 @@
 # misc
 .DS_Store
 *.pem
+.codex-protocol-ts/
+.codex-protocol-schema/
 
 # debug
 npm-debug.log*
