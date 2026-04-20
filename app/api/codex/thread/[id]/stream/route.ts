@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 
+import { assertAppRequestAuthorized } from "@/lib/codex/auth";
 import type { CodexSseEnvelope } from "@/lib/codex/remote";
 import { getCodexService } from "@/lib/codex/service";
 import { getSessionId } from "@/lib/codex/session";
@@ -22,6 +23,12 @@ export async function GET(
   request: NextRequest,
   context: RouteContext<"/api/codex/thread/[id]/stream">,
 ) {
+  try {
+    assertAppRequestAuthorized(request);
+  } catch {
+    return new Response("Authentication required.", { status: 401 });
+  }
+
   const sessionId = getSessionId(request);
 
   if (!sessionId) {

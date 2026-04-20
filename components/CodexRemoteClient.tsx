@@ -4,11 +4,13 @@ import {
   startTransition,
   useDeferredValue,
   useEffect,
+  useEffectEvent,
   useRef,
   useState,
 } from "react";
 
 import type {
+  CodexInteractionResponsePayload,
   CodexSseEnvelope,
   CodexThreadDetail,
   CodexThreadSummary,
@@ -22,6 +24,13 @@ type ThreadsResponse = {
   ok: boolean;
   activeThreadId?: string | null;
   threads?: CodexThreadSummary[];
+  error?: string;
+};
+
+type AuthStatusResponse = {
+  ok: boolean;
+  authenticated?: boolean;
+  protectionEnabled?: boolean;
   error?: string;
 };
 
@@ -61,9 +70,16 @@ export function CodexRemoteClient() {
   const [threads, setThreads] = useState<CodexThreadSummary[]>([]);
   const [details, setDetails] = useState<Record<string, CodexThreadDetail>>({});
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [authState, setAuthState] = useState<"checking" | "locked" | "unlocked">(
+    "checking",
+  );
+  const [accessToken, setAccessToken] = useState("");
+  const [isUnlocking, setIsUnlocking] = useState(false);
   const [isLoadingThreads, setIsLoadingThreads] = useState(true);
   const [isLoadingThread, setIsLoadingThread] = useState(false);
   const [isSending, setIsSending] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
+  const [activeActionId, setActiveActionId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [liveConnectionState, setLiveConnectionState] = useState<
     "connecting" | "live" | "reconnecting"
@@ -78,6 +94,25 @@ export function CodexRemoteClient() {
   const activeDetail = activeThreadId ? details[activeThreadId] ?? null : null;
   const deferredActiveDetail = useDeferredValue(activeDetail);
   const connectionState = activeThreadId ? liveConnectionState : "idle";
+  const handleInitialLoad = useEffectEvent(() => {
+    void loadAuthStatus();
+  });
+
+  function lockClient(message?: string) {
+    activeStreamRef.current?.close();
+    activeStreamRef.current = null;
+    startTransition(() => {
+      setThreads([]);
+      setDetails({});
+      setActiveThreadId(null);
+      setLiveConnectionState("connecting");
+      setAuthState("locked");
+    });
+    setError(message ?? null);
+    setIsLoadingThreads(false);
+    setIsLoadingThread(false);
+    setIsSending(false);
+  }
 
   function applyThreadDetail(detail: CodexThreadDetail) {
     startTransition(() => {
@@ -119,6 +154,12 @@ export function CodexRemoteClient() {
       const response = await fetch("/api/codex/threads", {
         cache: "no-store",
       });
+
+      if (response.status === 401) {
+        lockClient("Enter your access token to continue.");
+        return;
+      }
+
       const payload = (await response.json()) as ThreadsResponse;
 
       if (!response.ok || !payload.ok || !payload.threads) {
@@ -159,6 +200,12 @@ export function CodexRemoteClient() {
       const response = await fetch(`/api/codex/thread/${encodeURIComponent(threadId)}`, {
         cache: "no-store",
       });
+
+      if (response.status === 401) {
+        lockClient("Enter your access token to continue.");
+        return;
+      }
+
       const payload = (await response.json()) as ThreadResponse;
 
       if (!response.ok || !payload.ok || !payload.thread || !payload.timeline) {
@@ -182,6 +229,8 @@ export function CodexRemoteClient() {
 
   async function openThread(threadId: string): Promise<void> {
     setError(null);
+    setActiveActionId(null);
+    setIsStopping(false);
     setActiveThreadId(threadId);
     setLiveConnectionState("connecting");
     await fetchThreadDetail(threadId);
@@ -207,6 +256,11 @@ export function CodexRemoteClient() {
         },
       );
 
+      if (response.status === 401) {
+        lockClient("Enter your access token to continue.");
+        throw new Error("Authentication required.");
+      }
+
       const payload = (await response.json()) as { ok: boolean; error?: string };
 
       if (!response.ok || !payload.ok) {
@@ -222,6 +276,152 @@ export function CodexRemoteClient() {
     }
   }
 
+  async function stopTurn(turnId: string): Promise<void> {
+    if (!activeThreadId) {
+      throw new Error("Select a thread before stopping a turn.");
+    }
+
+    setIsStopping(true);
+    setError(null);
+
+    try {
+      const response = await fetch(
+        `/api/codex/thread/${encodeURIComponent(activeThreadId)}/stop`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ turnId }),
+        },
+      );
+
+      if (response.status === 401) {
+        lockClient("Enter your access token to continue.");
+        throw new Error("Authentication required.");
+      }
+
+      const payload = (await response.json()) as { ok: boolean; error?: string };
+
+      if (!response.ok || !payload.ok) {
+        throw new Error(payload.error ?? "Failed to stop the turn.");
+      }
+    } catch (stopError) {
+      const message =
+        stopError instanceof Error ? stopError.message : "Failed to stop the turn.";
+      setError(message);
+      throw stopError;
+    } finally {
+      setIsStopping(false);
+    }
+  }
+
+  async function resolveInteraction(
+    requestId: string,
+    payload: CodexInteractionResponsePayload,
+  ): Promise<void> {
+    if (!activeThreadId) {
+      throw new Error("Select a thread before responding.");
+    }
+
+    setActiveActionId(requestId);
+    setError(null);
+
+    try {
+      const response = await fetch(
+        `/api/codex/thread/${encodeURIComponent(activeThreadId)}/action`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ requestId, payload }),
+        },
+      );
+
+      if (response.status === 401) {
+        lockClient("Enter your access token to continue.");
+        throw new Error("Authentication required.");
+      }
+
+      const result = (await response.json()) as { ok: boolean; error?: string };
+
+      if (!response.ok || !result.ok) {
+        throw new Error(result.error ?? "Failed to respond to the action request.");
+      }
+    } catch (actionError) {
+      const message =
+        actionError instanceof Error
+          ? actionError.message
+          : "Failed to respond to the action request.";
+      setError(message);
+      throw actionError;
+    } finally {
+      setActiveActionId((current) => (current === requestId ? null : current));
+    }
+  }
+
+  async function loadAuthStatus() {
+    setError(null);
+
+    try {
+      const response = await fetch("/api/auth/status", {
+        cache: "no-store",
+      });
+      const payload = (await response.json()) as AuthStatusResponse;
+
+      if (!response.ok || !payload.ok) {
+        throw new Error(payload.error ?? "Failed to load auth status.");
+      }
+
+      if (!payload.authenticated) {
+        lockClient("Enter your access token to continue.");
+        return;
+      }
+
+      setAuthState("unlocked");
+      setIsLoadingThreads(true);
+      await loadThreadList({ preserveInitialLoading: true });
+    } catch (statusError) {
+      const message =
+        statusError instanceof Error
+          ? statusError.message
+          : "Failed to load auth status.";
+      lockClient(message);
+    }
+  }
+
+  async function unlockAccess(): Promise<void> {
+    setIsUnlocking(true);
+    setError(null);
+
+    try {
+      const response = await fetch("/api/auth/unlock", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ token: accessToken }),
+      });
+      const payload = (await response.json()) as AuthStatusResponse;
+
+      if (!response.ok || !payload.ok || !payload.authenticated) {
+        throw new Error(payload.error ?? "Failed to unlock access.");
+      }
+
+      setAccessToken("");
+      setAuthState("unlocked");
+      setIsLoadingThreads(true);
+      await loadThreadList({ preserveInitialLoading: true });
+    } catch (unlockError) {
+      const message =
+        unlockError instanceof Error ? unlockError.message : "Failed to unlock access.";
+      setError(message);
+    } finally {
+      setIsUnlocking(false);
+    }
+  }
+
   useEffect(() => {
     loadThreadListRef.current = loadThreadList;
   });
@@ -229,7 +429,7 @@ export function CodexRemoteClient() {
   useEffect(() => {
     initialThreadIdRef.current = new URLSearchParams(window.location.search).get("thread");
     const timer = window.setTimeout(() => {
-      void loadThreadListRef.current?.({ preserveInitialLoading: true });
+      handleInitialLoad();
     }, 0);
 
     return () => {
@@ -282,6 +482,70 @@ export function CodexRemoteClient() {
     };
   }, [activeThreadId]);
 
+  if (authState === "checking") {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-zinc-950 px-6 py-10 text-zinc-100">
+        <div className="w-full max-w-sm rounded-3xl border border-zinc-800 bg-zinc-900/80 p-6 shadow-2xl shadow-black/30">
+          <p className="text-sm uppercase tracking-[0.3em] text-zinc-500">
+            Codex Remote
+          </p>
+          <h1 className="mt-3 text-2xl font-semibold text-white">
+            Checking access
+          </h1>
+          <p className="mt-2 text-sm text-zinc-400">
+            Connecting your mobile client to the remote Codex relay.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState === "locked") {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-zinc-950 px-6 py-10 text-zinc-100">
+        <div className="w-full max-w-sm rounded-3xl border border-zinc-800 bg-zinc-900/90 p-6 shadow-2xl shadow-black/30">
+          <p className="text-sm uppercase tracking-[0.3em] text-zinc-500">
+            Codex Remote
+          </p>
+          <h1 className="mt-3 text-2xl font-semibold text-white">
+            Unlock access
+          </h1>
+          <p className="mt-2 text-sm text-zinc-400">
+            Enter the access token you configured on the cloud app.
+          </p>
+          <form
+            className="mt-6 space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void unlockAccess();
+            }}
+          >
+            <input
+              className="w-full rounded-2xl border border-zinc-700 bg-zinc-950 px-4 py-3 text-sm text-white outline-none transition focus:border-emerald-400"
+              type="password"
+              autoComplete="current-password"
+              placeholder="Access token"
+              value={accessToken}
+              onChange={(event) => {
+                setAccessToken(event.target.value);
+              }}
+            />
+            {error ? (
+              <p className="text-sm text-rose-300">{error}</p>
+            ) : null}
+            <button
+              className="w-full rounded-2xl bg-emerald-400 px-4 py-3 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-60"
+              type="submit"
+              disabled={isUnlocking || accessToken.trim().length === 0}
+            >
+              {isUnlocking ? "Unlocking..." : "Unlock"}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   if (!activeThreadId) {
     return (
       <ThreadList
@@ -301,14 +565,20 @@ export function CodexRemoteClient() {
 
   return (
     <ThreadView
+      activeActionId={activeActionId}
       connectionState={connectionState}
       error={error}
       isLoading={isLoadingThread && deferredActiveDetail === null}
+      isStopping={isStopping}
       isSending={isSending}
       onBack={() => {
+        setActiveActionId(null);
+        setIsStopping(false);
         setActiveThreadId(null);
       }}
+      onResolveInteraction={resolveInteraction}
       onSend={sendPrompt}
+      onStop={stopTurn}
       thread={deferredActiveDetail}
     />
   );

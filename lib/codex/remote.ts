@@ -31,6 +31,88 @@ export type CodexLogSource =
   | "web_search"
   | "system";
 
+export type CodexInteractionStatus = "pending" | "submitted" | "resolved";
+
+export type CodexInteractionDecision =
+  | "accept"
+  | "acceptForSession"
+  | "decline"
+  | "cancel";
+
+export type CodexPermissionRequest = {
+  networkEnabled: boolean | null;
+  fileReadPaths: string[];
+  fileWritePaths: string[];
+};
+
+export type CodexUserInputOption = {
+  label: string;
+  description: string;
+};
+
+export type CodexUserInputQuestion = {
+  id: string;
+  header: string;
+  question: string;
+  isOther: boolean;
+  isSecret: boolean;
+  options: CodexUserInputOption[];
+};
+
+export type CodexInteractionRequest =
+  | {
+      requestId: string;
+      turnId: string;
+      itemId: string;
+      requestType: "command_approval";
+      status: CodexInteractionStatus;
+      reason: string | null;
+      command: string | null;
+      cwd: string | null;
+      availableDecisions: CodexInteractionDecision[];
+    }
+  | {
+      requestId: string;
+      turnId: string;
+      itemId: string;
+      requestType: "file_change_approval";
+      status: CodexInteractionStatus;
+      reason: string | null;
+      grantRoot: string | null;
+      availableDecisions: CodexInteractionDecision[];
+    }
+  | {
+      requestId: string;
+      turnId: string;
+      itemId: string;
+      requestType: "permissions_request";
+      status: CodexInteractionStatus;
+      reason: string | null;
+      permissions: CodexPermissionRequest;
+      availableDecisions: Extract<
+        CodexInteractionDecision,
+        "accept" | "acceptForSession"
+      >[];
+    }
+  | {
+      requestId: string;
+      turnId: string;
+      itemId: string;
+      requestType: "user_input";
+      status: CodexInteractionStatus;
+      questions: CodexUserInputQuestion[];
+    };
+
+export type CodexInteractionResponsePayload =
+  | {
+      type: "decision";
+      decision: CodexInteractionDecision;
+    }
+  | {
+      type: "user_input";
+      answers: Record<string, string[]>;
+    };
+
 export type CodexThreadSummary = {
   threadId: string;
   title: string;
@@ -119,6 +201,14 @@ export type CodexTimelineEntry =
       riskLevel: string | null;
       rationale: string | null;
       action: string;
+    }
+  | {
+      id: string;
+      kind: "interaction_request";
+      timestamp: number;
+      threadId: string;
+      turnId: string;
+      request: CodexInteractionRequest;
     }
   | {
       id: string;
@@ -426,6 +516,23 @@ export function createApprovalEntry(args: {
     riskLevel: args.riskLevel,
     rationale: args.rationale,
     action: args.action,
+  };
+}
+
+export function createInteractionRequestEntry(args: {
+  id: string;
+  threadId: string;
+  turnId: string;
+  timestamp: number;
+  request: CodexInteractionRequest;
+}): CodexTimelineEntry {
+  return {
+    id: args.id,
+    kind: "interaction_request",
+    timestamp: args.timestamp,
+    threadId: args.threadId,
+    turnId: args.turnId,
+    request: args.request,
   };
 }
 

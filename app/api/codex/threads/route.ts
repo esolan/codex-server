@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { assertAppRequestAuthorized } from "@/lib/codex/auth";
 import { getCodexService } from "@/lib/codex/service";
 import { CodexApiError } from "@/lib/codex/errors";
 import { applySessionCookie, getOrCreateSessionId } from "@/lib/codex/session";
@@ -8,9 +9,9 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(request: NextRequest) {
-  const { sessionId, isNewSession } = getOrCreateSessionId(request);
-
   try {
+    assertAppRequestAuthorized(request);
+    const { sessionId, isNewSession } = getOrCreateSessionId(request);
     const result = await getCodexService().listThreads(sessionId);
     const response = NextResponse.json({
       ok: true,

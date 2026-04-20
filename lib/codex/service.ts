@@ -1,8 +1,12 @@
 import type { CodexClientEvent } from "./events";
 import { getCodexClient } from "./client";
+import { CodexApiError } from "./errors";
 import type {
   CodexSseEnvelope,
   CodexThreadDetail,
+  CodexInteractionDecision,
+  CodexInteractionRequest,
+  CodexInteractionResponsePayload,
   CodexThreadSummary,
   CodexTimelineEntry,
 } from "./remote";
@@ -12,6 +16,7 @@ import {
   createDiffEntry,
   createErrorEntry,
   createFileChangeEntry,
+  createInteractionRequestEntry,
   createLogEntry,
   createPlaceholderThreadSummary,
   createTurnCompletedEntry,
@@ -35,13 +40,20 @@ type ThreadState = {
   summary: CodexThreadSummary;
   timeline: CodexTimelineEntry[];
   entryPositions: Map<string, number>;
+  interactions: Map<string, CodexInteractionRequest>;
   subscribers: Map<string, (envelope: CodexSseEnvelope) => void>;
   eventBuffer: CodexSseEnvelope[];
   nextEventId: number;
 };
 
 const THREAD_EVENT_BUFFER_SIZE = 250;
-const CODEX_SERVICE_VERSION = 2;
+const CODEX_SERVICE_VERSION = 4;
+const SUPPORTED_INTERACTION_DECISIONS = new Set<CodexInteractionDecision>([
+  "accept",
+  "acceptForSession",
+  "decline",
+  "cancel",
+]);
 
 export class CodexService {
   private readonly client = getCodexClient();
@@ -54,19 +66,11 @@ export class CodexService {
     });
   }
 
-  async startThread(sessionId: string) {
-    const response = await this.client.startThread();
-    const session = this.getOrCreateSession(sessionId);
-    const state = this.getOrCreateThreadState(response.thread.id);
-
-    session.activeThreadId = response.thread.id;
-    this.replaceThreadState(
-      state,
-      normalizeThreadSummary(response.thread),
-      normalizeThreadTimeline(response.thread),
+  async startThread() {
+    throw new CodexApiError(
+      410,
+      "The cloud relay does not create new Codex threads. Attach to an existing desktop thread instead.",
     );
-
-    return response.thread;
   }
 
   async listThreads(sessionId: string): Promise<{
@@ -74,11 +78,23 @@ export class CodexService {
     threads: CodexThreadSummary[];
   }> {
     const session = this.getOrCreateSession(sessionId);
-    const threads = await this.client.listThreads();
+    let summaries: CodexThreadSummary[];
 
-    const summaries = threads
-      .map((thread) => normalizeThreadSummary(thread))
-      .sort((left, right) => right.lastUpdated - left.lastUpdated);
+    try {
+      const threads = await this.client.listThreads();
+
+      summaries = threads
+        .map((thread) => normalizeThreadSummary(thread))
+        .sort((left, right) => right.lastUpdated - left.lastUpdated);
+    } catch (error) {
+      if (this.threads.size === 0) {
+        throw error;
+      }
+
+      summaries = [...this.threads.values()]
+        .map((thread) => thread.summary)
+        .sort((left, right) => right.lastUpdated - left.lastUpdated);
+    }
 
     for (const summary of summaries) {
       const state = this.getOrCreateThreadState(summary.threadId);
@@ -100,18 +116,32 @@ export class CodexService {
 
   async getThread(sessionId: string, threadId: string): Promise<CodexThreadDetail> {
     const session = this.getOrCreateSession(sessionId);
-    const response = await this.client.getThread(threadId);
-    const summary = normalizeThreadSummary(response.thread);
-    const timeline = normalizeThreadTimeline(response.thread);
-    const state = this.getOrCreateThreadState(threadId);
+    try {
+      const response = await this.client.getThread(threadId);
+      const summary = normalizeThreadSummary(response.thread);
+      const timeline = normalizeThreadTimeline(response.thread);
+      const state = this.getOrCreateThreadState(threadId);
 
-    session.activeThreadId = threadId;
-    this.replaceThreadState(state, summary, timeline);
+      session.activeThreadId = threadId;
+      this.replaceThreadState(state, summary, timeline);
 
-    return {
-      thread: state.summary,
-      timeline: [...state.timeline],
-    };
+      return {
+        thread: state.summary,
+        timeline: [...state.timeline],
+      };
+    } catch (error) {
+      const state = this.threads.get(threadId);
+
+      if (!state || state.timeline.length === 0) {
+        throw error;
+      }
+
+      session.activeThreadId = threadId;
+      return {
+        thread: state.summary,
+        timeline: [...state.timeline],
+      };
+    }
   }
 
   async sendMessage(sessionId: string, threadId: string, input: string) {
@@ -147,6 +177,87 @@ export class CodexService {
       threadId,
       turn: response.turn,
     };
+  }
+
+  async interruptTurn(sessionId: string, threadId: string, turnId: string) {
+    const session = this.getOrCreateSession(sessionId);
+    const state = this.getOrCreateThreadState(threadId);
+
+    session.activeThreadId = threadId;
+    await this.client.interruptTurn(threadId, turnId);
+
+    state.summary = {
+      ...state.summary,
+      lastUpdated: Date.now(),
+    };
+  }
+
+  async respondToInteraction(
+    sessionId: string,
+    threadId: string,
+    requestId: string,
+    payload: CodexInteractionResponsePayload,
+  ) {
+    const session = this.getOrCreateSession(sessionId);
+    const state = this.getOrCreateThreadState(threadId);
+    const interaction = state.interactions.get(requestId);
+
+    if (!interaction) {
+      throw new CodexApiError(404, "That Codex action request is no longer available.");
+    }
+
+    if (interaction.requestType === "user_input") {
+      if (payload.type !== "user_input") {
+        throw new CodexApiError(400, "This request expects user input answers.");
+      }
+
+      const nextAnswers: Record<string, string[]> = {};
+      for (const question of interaction.questions) {
+        const answers = payload.answers[question.id]?.filter((value) => value.trim().length > 0);
+        if (!answers || answers.length === 0) {
+          throw new CodexApiError(400, `Missing an answer for ${question.header}.`);
+        }
+
+        nextAnswers[question.id] = answers;
+      }
+
+      await this.client.respondToInteraction(threadId, requestId, {
+        type: "user_input",
+        answers: nextAnswers,
+      });
+    } else {
+      if (payload.type !== "decision") {
+        throw new CodexApiError(400, "This request expects an approval decision.");
+      }
+
+      if (
+        !interaction.availableDecisions.some(
+          (decision) => decision === payload.decision,
+        )
+      ) {
+        throw new CodexApiError(400, "That decision is not available for this request.");
+      }
+
+      await this.client.respondToInteraction(threadId, requestId, payload);
+    }
+
+    session.activeThreadId = threadId;
+    const submittedRequest: CodexInteractionRequest = {
+      ...interaction,
+      status: "submitted",
+    };
+
+    state.interactions.set(requestId, submittedRequest);
+    this.publishEntry(
+      state,
+      createInteractionRequestEntry({
+        id: this.getInteractionEntryId(requestId),
+        threadId,
+        turnId: interaction.turnId,
+        timestamp: Date.now(),
+        request: submittedRequest,
+      }),
+    );
   }
 
   subscribeToThread(
@@ -202,6 +313,7 @@ export class CodexService {
       summary: createPlaceholderThreadSummary(threadId),
       timeline: [],
       entryPositions: new Map(),
+      interactions: new Map(),
       subscribers: new Map(),
       eventBuffer: [],
       nextEventId: 1,
@@ -216,8 +328,15 @@ export class CodexService {
     summary: CodexThreadSummary,
     timeline: CodexTimelineEntry[],
   ): void {
+    const liveInteractionEntries = state.timeline.filter(
+      (entry): entry is Extract<CodexTimelineEntry, { kind: "interaction_request" }> =>
+        entry.kind === "interaction_request",
+    );
+
     state.summary = summary;
-    state.timeline = [...timeline].sort((left, right) => left.timestamp - right.timestamp);
+    state.timeline = [...timeline, ...liveInteractionEntries].sort(
+      (left, right) => left.timestamp - right.timestamp,
+    );
     state.entryPositions = new Map(
       state.timeline.map((entry, index) => [entry.id, index]),
     );
@@ -358,6 +477,52 @@ export class CodexService {
             riskLevel: event.review.riskLevel,
             rationale: event.review.rationale,
             action: describeApprovalAction(event.action),
+          }),
+        );
+        return;
+      }
+      case "interaction.requested": {
+        const state = this.getOrCreateThreadState(event.threadId);
+        const interaction = this.normalizeInteractionRequest(event);
+
+        state.interactions.set(interaction.requestId, interaction);
+        state.summary = {
+          ...state.summary,
+          lastUpdated: event.timestamp,
+        };
+        this.publishEntry(
+          state,
+          createInteractionRequestEntry({
+            id: this.getInteractionEntryId(interaction.requestId),
+            threadId: event.threadId,
+            turnId: interaction.turnId,
+            timestamp: event.timestamp,
+            request: interaction,
+          }),
+        );
+        return;
+      }
+      case "interaction.resolved": {
+        const state = this.getOrCreateThreadState(event.threadId);
+        const interaction = state.interactions.get(event.requestId);
+
+        if (!interaction) {
+          return;
+        }
+
+        const resolvedRequest: CodexInteractionRequest = {
+          ...interaction,
+          status: "resolved",
+        };
+        state.interactions.set(event.requestId, resolvedRequest);
+        this.publishEntry(
+          state,
+          createInteractionRequestEntry({
+            id: this.getInteractionEntryId(event.requestId),
+            threadId: event.threadId,
+            turnId: resolvedRequest.turnId,
+            timestamp: event.timestamp,
+            request: resolvedRequest,
           }),
         );
         return;
@@ -730,6 +895,87 @@ export class CodexService {
     return state.timeline[index] ?? null;
   }
 
+  private getInteractionEntryId(requestId: string): string {
+    return `interaction:${requestId}`;
+  }
+
+  private normalizeInteractionRequest(
+    event: Extract<CodexClientEvent, { type: "interaction.requested" }>,
+  ): CodexInteractionRequest {
+    switch (event.request.requestType) {
+      case "command_approval":
+        {
+          const availableDecisions = event.request.availableDecisions.filter((decision) =>
+            SUPPORTED_INTERACTION_DECISIONS.has(decision as CodexInteractionDecision),
+          ) as CodexInteractionDecision[];
+
+        return {
+          requestId: event.request.requestId,
+          turnId: event.turnId,
+          itemId: event.request.itemId,
+          requestType: "command_approval",
+          status: "pending",
+          reason: event.request.reason,
+          command: event.request.command,
+          cwd: event.request.cwd,
+          availableDecisions:
+            availableDecisions.length > 0 ? availableDecisions : ["accept", "decline"],
+        };
+        }
+      case "file_change_approval":
+        {
+          const availableDecisions = event.request.availableDecisions.filter((decision) =>
+            SUPPORTED_INTERACTION_DECISIONS.has(decision as CodexInteractionDecision),
+          ) as CodexInteractionDecision[];
+
+        return {
+          requestId: event.request.requestId,
+          turnId: event.turnId,
+          itemId: event.request.itemId,
+          requestType: "file_change_approval",
+          status: "pending",
+          reason: event.request.reason,
+          grantRoot: event.request.grantRoot,
+          availableDecisions:
+            availableDecisions.length > 0 ? availableDecisions : ["accept", "decline"],
+        };
+        }
+      case "permissions_request":
+        return {
+          requestId: event.request.requestId,
+          turnId: event.turnId,
+          itemId: event.request.itemId,
+          requestType: "permissions_request",
+          status: "pending",
+          reason: event.request.reason,
+          permissions: {
+            networkEnabled: event.request.permissions.network?.enabled ?? null,
+            fileReadPaths: event.request.permissions.fileSystem?.read ?? [],
+            fileWritePaths: event.request.permissions.fileSystem?.write ?? [],
+          },
+          availableDecisions: event.request.availableScopes.includes("session")
+            ? ["accept", "acceptForSession"]
+            : ["accept"],
+        };
+      case "user_input":
+        return {
+          requestId: event.request.requestId,
+          turnId: event.turnId,
+          itemId: event.request.itemId,
+          requestType: "user_input",
+          status: "pending",
+          questions: event.request.questions.map((question) => ({
+            id: question.id,
+            header: question.header,
+            question: question.question,
+            isOther: question.isOther,
+            isSecret: question.isSecret,
+            options: question.options ?? [],
+          })),
+        };
+    }
+  }
+
   private publishEntry(state: ThreadState, entry: CodexTimelineEntry): void {
     const existingIndex = state.entryPositions.get(entry.id);
 
@@ -767,21 +1013,23 @@ export class CodexService {
 }
 
 declare global {
-  var __codexService__: CodexService | undefined;
+  var __codexService__: unknown;
   var __codexServiceVersion__: number | undefined;
 }
 
 function hasCurrentCodexServiceShape(value: unknown): value is CodexService {
-  if (!(value instanceof CodexService)) {
+  if (typeof value !== "object" || value === null) {
     return false;
   }
 
   return (
-    typeof value.startThread === "function" &&
-    typeof value.listThreads === "function" &&
-    typeof value.getThread === "function" &&
-    typeof value.sendMessage === "function" &&
-    typeof value.subscribeToThread === "function"
+    typeof Reflect.get(value, "startThread") === "function" &&
+    typeof Reflect.get(value, "listThreads") === "function" &&
+    typeof Reflect.get(value, "getThread") === "function" &&
+    typeof Reflect.get(value, "sendMessage") === "function" &&
+    typeof Reflect.get(value, "interruptTurn") === "function" &&
+    typeof Reflect.get(value, "respondToInteraction") === "function" &&
+    typeof Reflect.get(value, "subscribeToThread") === "function"
   );
 }
 

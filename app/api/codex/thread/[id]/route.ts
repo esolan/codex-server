@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { assertAppRequestAuthorized } from "@/lib/codex/auth";
 import { CodexApiError } from "@/lib/codex/errors";
 import { getCodexService } from "@/lib/codex/service";
 import { applySessionCookie, getOrCreateSessionId } from "@/lib/codex/session";
@@ -12,9 +13,10 @@ export async function GET(
   context: RouteContext<"/api/codex/thread/[id]">,
 ) {
   const { id } = await context.params;
-  const { sessionId, isNewSession } = getOrCreateSessionId(request);
 
   try {
+    assertAppRequestAuthorized(request);
+    const { sessionId, isNewSession } = getOrCreateSessionId(request);
     const detail = await getCodexService().getThread(sessionId, id);
     const response = NextResponse.json({
       ok: true,

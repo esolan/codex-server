@@ -1,52 +1,23 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import type { IncomingMessage } from "node:http";
 
-import type { CodexClientEvent } from "./events";
+import type { RawData, WebSocket } from "ws";
+
 import {
-  isJsonRpcFailure,
-  isJsonRpcNotification,
-  isJsonRpcSuccess,
-  type AgentMessageDeltaNotification,
-  type CodexThread,
-  type CommandExecutionOutputDeltaNotification,
-  type ErrorNotification,
-  type FileChangeOutputDeltaNotification,
-  type InitializeParams,
-  type InitializeResponse,
-  type ItemCompletedNotification,
-  type ItemGuardianApprovalReviewCompletedNotification,
-  type ItemGuardianApprovalReviewStartedNotification,
-  type ItemStartedNotification,
-  type JsonRpcFailure,
-  type JsonRpcId,
-  type JsonRpcMessage,
-  type JsonRpcNotification,
-  type JsonRpcRequest,
-  type JsonRpcSuccess,
-  type PlanDeltaNotification,
-  type ReasoningTextDeltaNotification,
-  type TerminalInteractionNotification,
-  type ThreadLoadedListParams,
-  type ThreadLoadedListResponse,
-  type ThreadNameUpdatedNotification,
-  type ThreadReadParams,
-  type ThreadReadResponse,
-  type ThreadResumeParams,
-  type ThreadResumeResponse,
-  type ThreadStartedNotification,
-  type ThreadStartParams,
-  type ThreadStartResponse,
-  type ThreadStatusChangedNotification,
-  type TurnCompletedNotification,
-  type TurnDiffUpdatedNotification,
-  type TurnStartedNotification,
-  type TurnStartParams,
-  type TurnStartResponse,
-} from "./protocol";
-import { FIXED_DEVELOPER_INSTRUCTIONS } from "./safety";
+  parseAgentToCloudMessage,
+  type AgentConnectedMessage,
+  type AgentErrorMessage,
+  type CodexCommandResultMessage,
+  type CodexEvent,
+  type CodexInteractionResponseResultMessage,
+  type CodexInterruptResultMessage,
+  type CloudToAgentMessage,
+  type ThreadGetResultMessage,
+  type ThreadsListResultMessage,
+} from "./agent-protocol";
+import { CodexApiError } from "./errors";
+import type { CodexClientEvent } from "./events";
+import type { CodexThread, ThreadResumeResponse, ThreadStartResponse, TurnStartResponse } from "./protocol";
 
 type PendingRequest = {
   method: string;
@@ -55,53 +26,23 @@ type PendingRequest = {
   timeout: ReturnType<typeof setTimeout>;
 };
 
+type AgentConnection = {
+  socket: WebSocket;
+  machineId: string;
+  connectedAt: number;
+  remoteAddress: string | null;
+};
+
+const CODEX_CLIENT_VERSION = 4;
 const REQUEST_TIMEOUT_MS = 30_000;
-const RESTART_DELAY_MS = 1_500;
-const THREAD_LIST_PAGE_SIZE = 100;
-const CODEX_CLIENT_VERSION = 2;
-
-function resolveCodexExecutable(): string {
-  const configuredPath = process.env.CODEX_CLI_PATH;
-
-  if (configuredPath) {
-    return configuredPath;
-  }
-
-  const sandboxBinary = join(
-    homedir(),
-    ".codex",
-    ".sandbox-bin",
-    process.platform === "win32" ? "codex.exe" : "codex",
-  );
-
-  if (existsSync(sandboxBinary)) {
-    return sandboxBinary;
-  }
-
-  return "codex";
-}
-
-function toErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-
-  return String(error);
-}
+const WEB_SOCKET_OPEN = 1;
 
 export class CodexClient {
   private readonly eventEmitter = new EventEmitter();
-  private readonly executablePath = resolveCodexExecutable();
-  private readonly subscribedThreadIds = new Set<string>();
+  private readonly pendingRequests = new Map<string, PendingRequest>();
 
-  private child: ChildProcessWithoutNullStreams | null = null;
-  private stdoutBuffer = "";
-  private stderrBuffer = "";
+  private connection: AgentConnection | null = null;
   private nextRequestId = 1;
-  private pendingRequests = new Map<JsonRpcId, PendingRequest>();
-  private startPromise: Promise<void> | null = null;
-  private restartTimer: ReturnType<typeof setTimeout> | null = null;
-  private intentionalShutdown = false;
 
   constructor() {
     this.eventEmitter.setMaxListeners(100);
@@ -114,92 +55,106 @@ export class CodexClient {
     };
   }
 
-  async subscribeToThread(
-    threadId: string,
-    callback: (event: CodexClientEvent) => void,
-  ): Promise<() => void> {
-    await this.getThread(threadId);
-
-    const unsubscribe = this.subscribeToEvents((event) => {
-      if ("threadId" in event && event.threadId === threadId) {
-        callback(event);
-        return;
-      }
-
-      if (event.type === "thread.started" && event.thread.id === threadId) {
-        callback(event);
-      }
+  acceptConnection(socket: WebSocket, request: IncomingMessage): void {
+    socket.on("message", (data, isBinary) => {
+      this.handleSocketMessage(socket, data, isBinary);
+    });
+    socket.on("close", (code, reasonBuffer) => {
+      this.handleSocketClose(socket, code, reasonBuffer.toString("utf8"));
+    });
+    socket.on("error", (error) => {
+      this.emitProcessLog(`Agent websocket error: ${error.message}`);
     });
 
-    return unsubscribe;
+    this.emitProcessStatus(
+      "starting",
+      `Agent websocket connected from ${request.socket.remoteAddress ?? "unknown"}.`,
+    );
   }
 
   async startThread(): Promise<ThreadStartResponse> {
-    await this.ensureStarted();
-
-    const params: ThreadStartParams = {
-      cwd: process.cwd(),
-      approvalPolicy: "on-request",
-      sandbox: "workspace-write",
-      developerInstructions: FIXED_DEVELOPER_INSTRUCTIONS,
-      serviceName: "codex-next-app",
-    };
-
-    const response = await this.sendRpc<ThreadStartResponse>("thread/start", params);
-    this.subscribedThreadIds.add(response.thread.id);
-    return response;
+    throw new CodexApiError(
+      410,
+      "The cloud app no longer launches Codex threads directly. Attach to an existing desktop thread instead.",
+    );
   }
 
   async listThreads(): Promise<CodexThread[]> {
-    await this.ensureStarted();
+    const response = await this.sendRequest<ThreadsListResultMessage>("threads_list", (requestId) => ({
+      type: "threads_list",
+      requestId,
+    }));
 
-    const threadIds = await this.listLoadedThreadIds();
-    const threads = await Promise.all(
-      threadIds.map(async (threadId) => {
-        try {
-          const params: ThreadReadParams = {
-            threadId,
-            includeTurns: false,
-          };
-          const response = await this.sendRpc<ThreadReadResponse>("thread/read", params);
-          return response.thread;
-        } catch (error) {
-          this.emitProcessLog(`Skipping thread ${threadId}: ${toErrorMessage(error)}`);
-          return null;
-        }
-      }),
-    );
-
-    return threads.filter((thread): thread is CodexThread => thread !== null);
+    return response.threads;
   }
 
   async getThread(threadId: string): Promise<ThreadResumeResponse> {
-    await this.ensureStarted();
-    this.subscribedThreadIds.add(threadId);
-
-    const params: ThreadResumeParams = {
+    const response = await this.sendRequest<ThreadGetResultMessage>("thread_get", (requestId) => ({
+      type: "thread_get",
+      requestId,
       threadId,
-    };
+    }));
 
-    return this.sendRpc<ThreadResumeResponse>("thread/resume", params);
+    return {
+      thread: response.thread,
+    };
   }
 
   async sendMessage(threadId: string, input: string): Promise<TurnStartResponse> {
-    await this.ensureStarted();
-    this.subscribedThreadIds.add(threadId);
+    const response = await this.sendRequest<CodexCommandResultMessage>(
+      "codex_command",
+      (requestId) => ({
+        type: "codex_command",
+        requestId,
+        threadId,
+        input,
+      }),
+    );
 
-    const params: TurnStartParams = {
-      threadId,
-      input: [
-        {
-          type: "text",
-          text: input,
-          text_elements: [],
-        },
-      ],
+    return {
+      turn: response.turn,
     };
+  }
 
-    return this.sendRpc<TurnStartResponse>("turn/start", params);
+  async interruptTurn(threadId: string, turnId: string): Promise<void> {
+    await this.sendRequest<CodexInterruptResultMessage>(
+      "codex_interrupt",
+      (requestId) => ({
+        type: "codex_interrupt",
+        requestId,
+        threadId,
+        turnId,
+      }),
+    );
+  }
+
+  async respondToInteraction(
+    threadId: string,
+    interactionId: string,
+    response:
+      | {
+          type: "decision";
+          decision: "accept" | "acceptForSession" | "decline" | "cancel";
+        }
+      | {
+          type: "user_input";
+          answers: Record<string, string[]>;
+        },
+  ): Promise<void> {
+    await this.sendRequest<CodexInteractionResponseResultMessage>(
+      "codex_interaction_response",
+      (requestId) => ({
+        type: "codex_interaction_response",
+        requestId,
+        threadId,
+        interactionId,
+        response,
+      }),
+    );
+  }
+
+  isAgentConnected(): boolean {
+    return this.connection?.socket.readyState === WEB_SOCKET_OPEN;
   }
 
   private emit(event: CodexClientEvent): void {
@@ -242,486 +197,166 @@ export class CodexClient {
     });
   }
 
-  private async ensureStarted(): Promise<void> {
-    if (this.child !== null) {
-      return;
-    }
+  private async sendRequest<TResult>(
+    method: string,
+    createMessage: (requestId: string) => CloudToAgentMessage,
+  ): Promise<TResult> {
+    const connection = this.connection;
 
-    if (this.startPromise !== null) {
-      return this.startPromise;
-    }
-
-    this.startPromise = this.startProcess().finally(() => {
-      this.startPromise = null;
-    });
-
-    return this.startPromise;
-  }
-
-  private async startProcess(): Promise<void> {
-    if (this.restartTimer !== null) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
-
-    const isRestart = this.child === null && this.subscribedThreadIds.size > 0;
-    this.intentionalShutdown = false;
-    this.emitProcessStatus(
-      isRestart ? "restarting" : "starting",
-      `Launching ${this.executablePath} app-server`,
-    );
-
-    const child = spawn(this.executablePath, ["app-server", "--listen", "stdio://"], {
-      cwd: process.cwd(),
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      this.handleStdoutData(chunk);
-    });
-    child.stderr.on("data", (chunk: string) => {
-      this.handleStderrData(chunk);
-    });
-    child.on("exit", (code, signal) => {
-      this.handleProcessExit(code, signal);
-    });
-    child.on("error", (error) => {
-      this.emitError(`Codex process error: ${error.message}`);
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      const handleSpawn = () => {
-        cleanup();
-        resolve();
-      };
-
-      const handleError = (error: Error) => {
-        cleanup();
-        reject(error);
-      };
-
-      const cleanup = () => {
-        child.off("spawn", handleSpawn);
-        child.off("error", handleError);
-      };
-
-      child.once("spawn", handleSpawn);
-      child.once("error", handleError);
-    });
-
-    this.child = child;
-    await this.initialize();
-    await this.resubscribeThreads();
-    this.emitProcessStatus("ready", "Codex app-server is ready.");
-  }
-
-  private async initialize(): Promise<InitializeResponse> {
-    const params: InitializeParams = {
-      clientInfo: {
-        name: "codex-next-app",
-        version: "0.1.0",
-      },
-      capabilities: {
-        experimentalApi: false,
-      },
-    };
-
-    return this.sendRpc<InitializeResponse>("initialize", params);
-  }
-
-  private async listLoadedThreadIds(): Promise<string[]> {
-    const results: string[] = [];
-    let cursor: string | null = null;
-
-    do {
-      const params: ThreadLoadedListParams = {
-        cursor,
-        limit: THREAD_LIST_PAGE_SIZE,
-      };
-
-      const response = await this.sendRpc<ThreadLoadedListResponse>(
-        "thread/loaded/list",
-        params,
+    if (!connection || connection.socket.readyState !== WEB_SOCKET_OPEN) {
+      throw new CodexApiError(
+        503,
+        "No local Codex agent is connected. Start the desktop agent and try again.",
       );
-
-      results.push(...response.data);
-      cursor = response.nextCursor;
-    } while (cursor);
-
-    return results;
-  }
-
-  private async resubscribeThreads(): Promise<void> {
-    for (const threadId of this.subscribedThreadIds) {
-      const params: ThreadResumeParams = {
-        threadId,
-      };
-
-      try {
-        await this.sendRpc<ThreadResumeResponse>("thread/resume", params);
-      } catch (error) {
-        this.emitError(
-          `Failed to resume thread ${threadId} after reconnect.`,
-          toErrorMessage(error),
-          threadId,
-        );
-      }
-    }
-  }
-
-  private async sendRpc<TResult>(method: string, params?: unknown): Promise<TResult> {
-    const child = this.child;
-
-    if (child === null) {
-      throw new Error(`Cannot send ${method}: Codex app-server is not running.`);
     }
 
-    const id = this.nextRequestId++;
-    const payload: JsonRpcRequest<unknown> = {
-      jsonrpc: "2.0",
-      id,
-      method,
-      ...(params === undefined ? {} : { params }),
-    };
+    const requestId = `${Date.now()}:${this.nextRequestId++}`;
+    const message = createMessage(requestId);
 
     return new Promise<TResult>((resolve, reject) => {
       const timeout = setTimeout(() => {
-        this.pendingRequests.delete(id);
+        this.pendingRequests.delete(requestId);
         reject(new Error(`${method} timed out after ${REQUEST_TIMEOUT_MS}ms.`));
       }, REQUEST_TIMEOUT_MS);
 
-      this.pendingRequests.set(id, {
+      this.pendingRequests.set(requestId, {
         method,
         timeout,
         resolve: (value) => resolve(value as TResult),
         reject,
       });
 
-      child.stdin.write(`${JSON.stringify(payload)}\n`, (error) => {
+      connection.socket.send(JSON.stringify(message), (error) => {
         if (!error) {
           return;
         }
 
-        const pendingRequest = this.pendingRequests.get(id);
+        const pendingRequest = this.pendingRequests.get(requestId);
         if (!pendingRequest) {
           return;
         }
 
         clearTimeout(pendingRequest.timeout);
-        this.pendingRequests.delete(id);
-        reject(new Error(`Failed to write ${method} request: ${error.message}`));
+        this.pendingRequests.delete(requestId);
+        reject(new Error(`Failed to send ${method} request to agent: ${error.message}`));
       });
     });
   }
 
-  private handleStdoutData(chunk: string): void {
-    this.stdoutBuffer += chunk;
-    const lines = this.stdoutBuffer.split(/\r?\n/);
-    this.stdoutBuffer = lines.pop() ?? "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed) {
-        this.handleStdoutLine(trimmed);
-      }
+  private handleSocketMessage(
+    socket: WebSocket,
+    data: RawData,
+    isBinary: boolean,
+  ): void {
+    if (isBinary) {
+      socket.close(1003, "Binary websocket frames are not supported.");
+      return;
     }
-  }
 
-  private handleStderrData(chunk: string): void {
-    this.stderrBuffer += chunk;
-    const lines = this.stderrBuffer.split(/\r?\n/);
-    this.stderrBuffer = lines.pop() ?? "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed) {
-        this.emitProcessLog(trimmed);
-      }
-    }
-  }
-
-  private handleStdoutLine(line: string): void {
-    let parsed: JsonRpcMessage;
+    let parsed: unknown;
 
     try {
-      parsed = JSON.parse(line) as JsonRpcMessage;
+      parsed = JSON.parse(data.toString());
     } catch {
-      this.emitProcessLog(line);
+      socket.close(1008, "Messages must be valid JSON.");
       return;
     }
 
-    if (isJsonRpcNotification(parsed)) {
-      this.handleNotification(parsed);
+    const message = parseAgentToCloudMessage(parsed);
+
+    if (!message) {
+      socket.close(1008, "Invalid agent message.");
       return;
     }
 
-    if (isJsonRpcSuccess(parsed)) {
-      this.handleSuccess(parsed);
-      return;
-    }
-
-    if (isJsonRpcFailure(parsed)) {
-      this.handleFailure(parsed);
+    switch (message.type) {
+      case "agent_connected":
+        this.handleAgentConnected(socket, message);
+        return;
+      case "threads_list_result":
+      case "thread_get_result":
+      case "codex_command_result":
+      case "codex_interrupt_result":
+      case "codex_interaction_response_result":
+        this.resolvePendingRequest(message.requestId, message);
+        return;
+      case "codex_event":
+        this.handleCodexEvent(message);
+        return;
+      case "agent_error":
+        this.handleAgentError(message);
     }
   }
 
-  private handleSuccess(message: JsonRpcSuccess<unknown>): void {
-    const pendingRequest = this.pendingRequests.get(message.id);
+  private handleAgentConnected(socket: WebSocket, message: AgentConnectedMessage): void {
+    if (this.connection && this.connection.socket !== socket) {
+      this.connection.socket.close(1012, "Superseded by a new agent connection.");
+    }
+
+    this.connection = {
+      socket,
+      machineId: message.machineId,
+      connectedAt: Date.now(),
+      remoteAddress: socket.url ?? null,
+    };
+
+    this.emitProcessStatus("ready", `Desktop agent ${message.machineId} is connected.`);
+  }
+
+  private handleCodexEvent(message: CodexEvent): void {
+    this.emit(message.event);
+  }
+
+  private handleAgentError(message: AgentErrorMessage): void {
+    if (message.requestId) {
+      this.rejectPendingRequest(message.requestId, message.message, message.detail ?? null);
+      return;
+    }
+
+    this.emitError(message.message, message.detail ?? null);
+  }
+
+  private handleSocketClose(socket: WebSocket, code: number, reason: string): void {
+    if (!this.connection || this.connection.socket !== socket) {
+      return;
+    }
+
+    const machineId = this.connection.machineId;
+    this.connection = null;
+    const detail = `Desktop agent ${machineId} disconnected (${code}${reason ? `: ${reason}` : ""}).`;
+    this.rejectPendingRequests(detail);
+    this.emitProcessStatus("stopped", detail);
+  }
+
+  private resolvePendingRequest(requestId: string, value: unknown): void {
+    const pendingRequest = this.pendingRequests.get(requestId);
+
     if (!pendingRequest) {
       return;
     }
 
     clearTimeout(pendingRequest.timeout);
-    this.pendingRequests.delete(message.id);
-    pendingRequest.resolve(message.result);
+    this.pendingRequests.delete(requestId);
+    pendingRequest.resolve(value);
   }
 
-  private handleFailure(message: JsonRpcFailure): void {
-    const pendingRequest = this.pendingRequests.get(message.id);
-    const error = new Error(
-      `Codex ${pendingRequest?.method ?? "request"} failed: ${message.error.message}`,
+  private rejectPendingRequest(
+    requestId: string,
+    message: string,
+    detail?: string | null,
+  ): void {
+    const pendingRequest = this.pendingRequests.get(requestId);
+
+    if (!pendingRequest) {
+      this.emitError(message, detail ?? null);
+      return;
+    }
+
+    clearTimeout(pendingRequest.timeout);
+    this.pendingRequests.delete(requestId);
+    pendingRequest.reject(
+      new Error(detail ? `${message} ${detail}`.trim() : message),
     );
-
-    if (!pendingRequest) {
-      this.emitError(error.message);
-      return;
-    }
-
-    clearTimeout(pendingRequest.timeout);
-    this.pendingRequests.delete(message.id);
-    pendingRequest.reject(error);
-  }
-
-  private handleNotification(notification: JsonRpcNotification<unknown>): void {
-    switch (notification.method) {
-      case "thread/started": {
-        const params = notification.params as ThreadStartedNotification;
-        this.emit({
-          type: "thread.started",
-          timestamp: Date.now(),
-          thread: params.thread,
-        });
-        return;
-      }
-      case "thread/status/changed": {
-        const params = notification.params as ThreadStatusChangedNotification;
-        this.emit({
-          type: "thread.status.changed",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          status: params.status,
-        });
-        return;
-      }
-      case "thread/name/updated": {
-        const params = notification.params as ThreadNameUpdatedNotification;
-        this.emit({
-          type: "thread.name.updated",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          name: params.threadName ?? null,
-        });
-        return;
-      }
-      case "turn/started": {
-        const params = notification.params as TurnStartedNotification;
-        this.emit({
-          type: "turn.started",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turn.id,
-          status: params.turn.status,
-          startedAt: params.turn.startedAt,
-        });
-        return;
-      }
-      case "turn/completed": {
-        const params = notification.params as TurnCompletedNotification;
-        this.emit({
-          type: "turn.completed",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turn.id,
-          status: params.turn.status,
-          completedAt: params.turn.completedAt,
-          durationMs: params.turn.durationMs,
-          error: params.turn.error?.message ?? params.turn.error?.additionalDetails ?? null,
-        });
-        return;
-      }
-      case "turn/diff/updated": {
-        const params = notification.params as TurnDiffUpdatedNotification;
-        this.emit({
-          type: "turn.diff.updated",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turnId,
-          diff: params.diff,
-        });
-        return;
-      }
-      case "item/started": {
-        const params = notification.params as ItemStartedNotification;
-        this.emit({
-          type: "item.started",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turnId,
-          item: params.item,
-        });
-        return;
-      }
-      case "item/agentMessage/delta": {
-        const params = notification.params as AgentMessageDeltaNotification;
-        this.emit({
-          type: "item.delta",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turnId,
-          itemId: params.itemId,
-          source: "agent_message",
-          delta: params.delta,
-        });
-        return;
-      }
-      case "item/plan/delta": {
-        const params = notification.params as PlanDeltaNotification;
-        this.emit({
-          type: "item.delta",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turnId,
-          itemId: params.itemId,
-          source: "plan",
-          delta: params.delta,
-        });
-        return;
-      }
-      case "item/reasoning/textDelta":
-      case "item/reasoning/summaryTextDelta":
-      case "item/reasoning/summaryPartAdded": {
-        const params = notification.params as ReasoningTextDeltaNotification;
-        this.emit({
-          type: "item.delta",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turnId,
-          itemId: params.itemId,
-          source: "reasoning",
-          delta: params.delta,
-        });
-        return;
-      }
-      case "item/commandExecution/outputDelta": {
-        const params = notification.params as CommandExecutionOutputDeltaNotification;
-        this.emit({
-          type: "item.delta",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turnId,
-          itemId: params.itemId,
-          source: "command_execution",
-          delta: params.delta,
-        });
-        return;
-      }
-      case "item/commandExecution/terminalInteraction": {
-        const params = notification.params as TerminalInteractionNotification;
-        this.emit({
-          type: "item.delta",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turnId,
-          itemId: params.itemId,
-          source: "terminal",
-          delta: params.stdin,
-        });
-        return;
-      }
-      case "item/fileChange/outputDelta": {
-        const params = notification.params as FileChangeOutputDeltaNotification;
-        this.emit({
-          type: "item.delta",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turnId,
-          itemId: params.itemId,
-          source: "file_change",
-          delta: params.delta,
-        });
-        return;
-      }
-      case "item/completed": {
-        const params = notification.params as ItemCompletedNotification;
-        this.emit({
-          type: "item.completed",
-          timestamp: Date.now(),
-          threadId: params.threadId,
-          turnId: params.turnId,
-          item: params.item,
-        });
-        return;
-      }
-      case "item/autoApprovalReview/started": {
-        const params =
-          notification.params as ItemGuardianApprovalReviewStartedNotification;
-        this.emit({
-          type: "approval.review",
-          timestamp: Date.now(),
-          phase: "started",
-          threadId: params.threadId,
-          turnId: params.turnId,
-          targetItemId: params.targetItemId,
-          review: params.review,
-          action: params.action,
-        });
-        return;
-      }
-      case "item/autoApprovalReview/completed": {
-        const params =
-          notification.params as ItemGuardianApprovalReviewCompletedNotification;
-        this.emit({
-          type: "approval.review",
-          timestamp: Date.now(),
-          phase: "completed",
-          threadId: params.threadId,
-          turnId: params.turnId,
-          targetItemId: params.targetItemId,
-          review: params.review,
-          action: params.action,
-        });
-        return;
-      }
-      case "error": {
-        const params = notification.params as ErrorNotification;
-        this.emitError(
-          params.error.message,
-          params.error.additionalDetails,
-          params.threadId,
-          params.turnId,
-        );
-        return;
-      }
-      default: {
-        return;
-      }
-    }
-  }
-
-  private handleProcessExit(code: number | null, signal: NodeJS.Signals | null): void {
-    this.child = null;
-    const exitSummary = `Codex app-server exited (${signal ?? code ?? "unknown"}).`;
-    this.rejectPendingRequests(exitSummary);
-    this.emitProcessStatus("stopped", exitSummary);
-
-    if (this.intentionalShutdown) {
-      return;
-    }
-
-    this.scheduleRestart(exitSummary);
   }
 
   private rejectPendingRequests(message: string): void {
@@ -732,40 +367,29 @@ export class CodexClient {
 
     this.pendingRequests.clear();
   }
-
-  private scheduleRestart(detail: string): void {
-    if (this.restartTimer !== null) {
-      return;
-    }
-
-    this.emitProcessStatus("restarting", `${detail} Restarting soon.`);
-    this.restartTimer = setTimeout(() => {
-      this.restartTimer = null;
-      void this.ensureStarted().catch((error) => {
-        this.emitError("Failed to restart Codex app-server.", toErrorMessage(error));
-        this.scheduleRestart("Retrying Codex app-server restart.");
-      });
-    }, RESTART_DELAY_MS);
-  }
 }
 
 declare global {
-  var __codexClient__: CodexClient | undefined;
+  var __codexClient__: unknown;
   var __codexClientVersion__: number | undefined;
 }
 
 function hasCurrentCodexClientShape(value: unknown): value is CodexClient {
-  if (!(value instanceof CodexClient)) {
+  if (typeof value !== "object" || value === null) {
     return false;
   }
 
-  return (
-    typeof value.startThread === "function" &&
-    typeof value.listThreads === "function" &&
-    typeof value.getThread === "function" &&
-    typeof value.sendMessage === "function"
-  );
-}
+    return (
+      typeof Reflect.get(value, "acceptConnection") === "function" &&
+      typeof Reflect.get(value, "startThread") === "function" &&
+      typeof Reflect.get(value, "listThreads") === "function" &&
+      typeof Reflect.get(value, "getThread") === "function" &&
+      typeof Reflect.get(value, "sendMessage") === "function" &&
+      typeof Reflect.get(value, "interruptTurn") === "function" &&
+      typeof Reflect.get(value, "respondToInteraction") === "function" &&
+      typeof Reflect.get(value, "subscribeToEvents") === "function"
+    );
+  }
 
 export function getCodexClient(): CodexClient {
   const existing = globalThis.__codexClient__;

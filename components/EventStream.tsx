@@ -1,6 +1,12 @@
 "use client";
 
-import { useDeferredValue, useEffect, useEffectEvent, useRef } from "react";
+import {
+  useDeferredValue,
+  useLayoutEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+} from "react";
 
 import type { CodexTimelineEntry } from "@/lib/codex/remote";
 
@@ -9,13 +15,81 @@ import { EventItem } from "./EventItem";
 type EventStreamProps = {
   entries: CodexTimelineEntry[];
   isLoading: boolean;
+  activeActionId: string | null;
+  onResolveInteraction: (
+    requestId: string,
+    payload:
+      | {
+          type: "decision";
+          decision: "accept" | "acceptForSession" | "decline" | "cancel";
+        }
+      | {
+          type: "user_input";
+          answers: Record<string, string[]>;
+        },
+  ) => Promise<void>;
 };
 
-export function EventStream({ entries, isLoading }: EventStreamProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const deferredEntries = useDeferredValue(entries);
+function shouldDisplayEntry(entry: CodexTimelineEntry): boolean {
+  switch (entry.kind) {
+    case "turn_started":
+    case "diff":
+      return false;
+    case "assistant_message":
+      return entry.text.trim().length > 0;
+    case "log":
+      if (entry.source === "plan" || entry.source === "reasoning" || entry.source === "hook_prompt") {
+        return false;
+      }
 
-  const scrollToLatest = useEffectEvent(() => {
+      return entry.message.trim().length > 0 || entry.label.trim().length > 0;
+    default:
+      return true;
+  }
+}
+
+function getEntryScrollSignature(entry: CodexTimelineEntry): string {
+  switch (entry.kind) {
+    case "user_message":
+    case "assistant_message":
+      return `${entry.id}:${entry.text.length}`;
+    case "log":
+      return `${entry.id}:${entry.message.length}:${entry.exitCode ?? ""}:${entry.durationMs ?? ""}`;
+    case "file_change":
+      return `${entry.id}:${entry.status}:${entry.delta?.length ?? 0}:${entry.changes.map((change) => change.diff.length).join(",")}`;
+    case "approval":
+      return `${entry.id}:${entry.phase}:${entry.reviewStatus}:${entry.rationale ?? ""}`;
+    case "interaction_request":
+      return `${entry.id}:${entry.request.status}`;
+    case "turn_completed":
+      return `${entry.id}:${entry.status}:${entry.error ?? ""}:${entry.durationMs ?? ""}`;
+    case "error":
+      return `${entry.id}:${entry.message.length}:${entry.detail?.length ?? 0}`;
+    case "turn_started":
+      return `${entry.id}:${entry.status}`;
+    case "diff":
+      return `${entry.id}:${entry.diff.length}`;
+  }
+}
+
+export function EventStream({
+  entries,
+  isLoading,
+  activeActionId,
+  onResolveInteraction,
+}: EventStreamProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const shouldStickToBottomRef = useRef(true);
+  const previousLastEntryIdRef = useRef<string | null>(null);
+  const deferredEntries = useDeferredValue(entries);
+  const visibleEntries = useMemo(
+    () => deferredEntries.filter((entry) => shouldDisplayEntry(entry)),
+    [deferredEntries],
+  );
+  const lastVisibleEntry = visibleEntries[visibleEntries.length - 1] ?? null;
+  const scrollSignature = lastVisibleEntry ? getEntryScrollSignature(lastVisibleEntry) : "empty";
+
+  const scrollToLatest = useEffectEvent((behavior: ScrollBehavior) => {
     const container = containerRef.current;
     if (!container) {
       return;
@@ -23,18 +97,40 @@ export function EventStream({ entries, isLoading }: EventStreamProps) {
 
     container.scrollTo({
       top: container.scrollHeight,
-      behavior: "smooth",
+      behavior,
     });
   });
 
-  useEffect(() => {
-    scrollToLatest();
-  }, [deferredEntries.length]);
+  useLayoutEffect(() => {
+    if (!shouldStickToBottomRef.current) {
+      return;
+    }
+
+    const nextLastEntryId = lastVisibleEntry?.id ?? null;
+    const behavior = previousLastEntryIdRef.current === nextLastEntryId ? "auto" : "smooth";
+    previousLastEntryIdRef.current = nextLastEntryId;
+    const frame = window.requestAnimationFrame(() => {
+      scrollToLatest(behavior);
+    });
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+    };
+  }, [isLoading, lastVisibleEntry, scrollSignature]);
 
   return (
-    <div ref={containerRef} className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+    <div
+      ref={containerRef}
+      onScroll={(event) => {
+        const container = event.currentTarget;
+        const distanceFromBottom =
+          container.scrollHeight - container.scrollTop - container.clientHeight;
+        shouldStickToBottomRef.current = distanceFromBottom < 144;
+      }}
+      className="flex-1 overflow-y-auto px-4 py-5 sm:px-6"
+    >
       <div className="mx-auto flex max-w-4xl flex-col gap-4">
-        {isLoading && deferredEntries.length === 0 ? (
+        {isLoading && visibleEntries.length === 0 ? (
           <div className="space-y-4">
             {Array.from({ length: 4 }).map((_, index) => (
               <div
@@ -43,12 +139,19 @@ export function EventStream({ entries, isLoading }: EventStreamProps) {
               />
             ))}
           </div>
-        ) : deferredEntries.length === 0 ? (
+        ) : visibleEntries.length === 0 ? (
           <div className="rounded-[1.75rem] border border-dashed border-white/10 px-5 py-12 text-center text-sm leading-6 text-slate-400">
             This thread does not have any visible timeline entries yet.
           </div>
         ) : (
-          deferredEntries.map((entry) => <EventItem key={entry.id} entry={entry} />)
+          visibleEntries.map((entry) => (
+            <EventItem
+              key={entry.id}
+              activeActionId={activeActionId}
+              entry={entry}
+              onResolveInteraction={onResolveInteraction}
+            />
+          ))
         )}
       </div>
     </div>

@@ -4,6 +4,9 @@ import type {
   CodexThreadStatus,
   GuardianApprovalReview,
   GuardianApprovalReviewAction,
+  PermissionGrantScope,
+  RequestPermissionProfile,
+  ToolRequestUserInputQuestion,
 } from "./protocol";
 
 export type CodexProcessStatus = "starting" | "ready" | "restarting" | "stopped";
@@ -102,6 +105,50 @@ export type CodexClientEvent =
       targetItemId: string;
       review: GuardianApprovalReview;
       action: GuardianApprovalReviewAction;
+    }
+  | {
+      type: "interaction.requested";
+      timestamp: number;
+      threadId: string;
+      turnId: string;
+      request:
+        | {
+            requestId: string;
+            itemId: string;
+            requestType: "command_approval";
+            reason: string | null;
+            command: string | null;
+            cwd: string | null;
+            availableDecisions: string[];
+          }
+        | {
+            requestId: string;
+            itemId: string;
+            requestType: "file_change_approval";
+            reason: string | null;
+            grantRoot: string | null;
+            availableDecisions: string[];
+          }
+        | {
+            requestId: string;
+            itemId: string;
+            requestType: "permissions_request";
+            reason: string | null;
+            permissions: RequestPermissionProfile;
+            availableScopes: PermissionGrantScope[];
+          }
+        | {
+            requestId: string;
+            itemId: string;
+            requestType: "user_input";
+            questions: ToolRequestUserInputQuestion[];
+          };
+    }
+  | {
+      type: "interaction.resolved";
+      timestamp: number;
+      threadId: string;
+      requestId: string;
     }
   | {
       type: "error";

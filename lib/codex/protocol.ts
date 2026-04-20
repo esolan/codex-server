@@ -136,6 +136,36 @@ export type HookPromptFragment = {
   [key: string]: unknown;
 };
 
+export type AdditionalFileSystemPermissions = {
+  read: string[] | null;
+  write: string[] | null;
+};
+
+export type AdditionalNetworkPermissions = {
+  enabled: boolean | null;
+};
+
+export type RequestPermissionProfile = {
+  network: AdditionalNetworkPermissions | null;
+  fileSystem: AdditionalFileSystemPermissions | null;
+};
+
+export type PermissionGrantScope = "turn" | "session";
+
+export type ToolRequestUserInputOption = {
+  label: string;
+  description: string;
+};
+
+export type ToolRequestUserInputQuestion = {
+  id: string;
+  header: string;
+  question: string;
+  isOther: boolean;
+  isSecret: boolean;
+  options: ToolRequestUserInputOption[] | null;
+};
+
 export type CodexThreadItem =
   | {
       type: "userMessage";
