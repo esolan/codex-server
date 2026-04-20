@@ -85,6 +85,7 @@ export function CodexRemoteClient() {
   const [isLoadingThreads, setIsLoadingThreads] = useState(true);
   const [isLoadingThread, setIsLoadingThread] = useState(false);
   const [isLoadingRateLimits, setIsLoadingRateLimits] = useState(false);
+  const [isCommitting, setIsCommitting] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [activeActionId, setActiveActionId] = useState<string | null>(null);
@@ -319,6 +320,8 @@ export function CodexRemoteClient() {
       if (!response.ok || !payload.ok) {
         throw new Error(payload.error ?? "Failed to send the prompt.");
       }
+
+      void loadRateLimits();
     } catch (sendError) {
       const message =
         sendError instanceof Error ? sendError.message : "Failed to send the prompt.";
@@ -326,6 +329,24 @@ export function CodexRemoteClient() {
       throw sendError;
     } finally {
       setIsSending(false);
+    }
+  }
+
+  async function commitAndPush(): Promise<void> {
+    if (!activeThreadId) {
+      throw new Error("Select a thread before asking Codex to commit and push.");
+    }
+
+    const instruction =
+      "Review the current working tree in this workspace, commit the current changes with an appropriate commit message, and push to the tracked remote branch. If there is no tracked remote branch or anything blocks the push, explain the issue clearly and stop.";
+
+    setIsCommitting(true);
+    setError(null);
+
+    try {
+      await sendPrompt(instruction);
+    } finally {
+      setIsCommitting(false);
     }
   }
 
@@ -629,6 +650,7 @@ export function CodexRemoteClient() {
       activeActionId={activeActionId}
       connectionState={connectionState}
       error={error}
+      isCommitting={isCommitting}
       isLoading={isLoadingThread && deferredActiveDetail === null}
       isRateLimitsLoading={isLoadingRateLimits}
       isStopping={isStopping}
@@ -639,6 +661,7 @@ export function CodexRemoteClient() {
         setRateLimits(null);
         setActiveThreadId(null);
       }}
+      onCommitAndPush={commitAndPush}
       onResolveInteraction={resolveInteraction}
       onSend={sendPrompt}
       onStop={stopTurn}

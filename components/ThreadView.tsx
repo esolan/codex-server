@@ -16,10 +16,12 @@ type ThreadViewProps = {
   connectionState: "idle" | "connecting" | "live" | "reconnecting";
   error: string | null;
   isLoading: boolean;
+  isCommitting: boolean;
   isRateLimitsLoading: boolean;
   isStopping: boolean;
   isSending: boolean;
   onBack: () => void;
+  onCommitAndPush: () => Promise<void>;
   onResolveInteraction: (
     requestId: string,
     payload: CodexInteractionResponsePayload,
@@ -169,33 +171,17 @@ function findLastCompletedTurnDuration(thread: CodexThreadDetail | null): number
   return null;
 }
 
-function formatRateLimitReset(resetsAt: number | null): string {
-  if (!resetsAt) {
-    return "Reset unknown";
-  }
-
-  const now = Date.now();
-  const remainingMs = Math.max(0, resetsAt - now);
-  const totalMinutes = Math.ceil(remainingMs / 60_000);
-
-  if (totalMinutes >= 60) {
-    const hours = Math.floor(totalMinutes / 60);
-    const minutes = totalMinutes % 60;
-    return minutes > 0 ? `Resets in ${hours}h ${minutes}m` : `Resets in ${hours}h`;
-  }
-
-  return `Resets in ${Math.max(1, totalMinutes)}m`;
-}
-
 export function ThreadView({
   activeActionId,
   connectionState,
   error,
   isLoading,
+  isCommitting,
   isRateLimitsLoading,
   isStopping,
   isSending,
   onBack,
+  onCommitAndPush,
   onResolveInteraction,
   onSend,
   onStop,
@@ -231,12 +217,12 @@ export function ThreadView({
   }, [activeTurn]);
 
   return (
-    <section className="relative flex min-h-screen flex-col overflow-hidden bg-[radial-gradient(circle_at_top,_rgba(56,189,248,0.08),_transparent_28rem),linear-gradient(180deg,_rgba(2,6,23,1),_rgba(15,23,42,0.96))]">
+    <section className="relative flex h-[100dvh] max-h-[100dvh] min-h-0 flex-col overflow-hidden bg-[radial-gradient(circle_at_top,_rgba(56,189,248,0.08),_transparent_28rem),linear-gradient(180deg,_rgba(2,6,23,1),_rgba(15,23,42,0.96))]">
       {isThreadActive ? (
         <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top,_rgba(59,130,246,0.16),_transparent_22rem),radial-gradient(circle_at_bottom,_rgba(37,99,235,0.14),_transparent_28rem)] opacity-80 animate-[pulse_3.2s_ease-in-out_infinite]" />
       ) : null}
 
-      <header className="sticky top-0 z-10 border-b border-white/10 bg-slate-950/85 px-4 py-4 backdrop-blur-xl sm:px-6">
+      <header className="z-20 border-b border-white/10 bg-slate-950/85 px-4 py-4 backdrop-blur-xl sm:px-6">
         <div className="mx-auto flex max-w-4xl items-start justify-between gap-4">
           <div className="min-w-0">
             <button
@@ -282,42 +268,6 @@ export function ThreadView({
                 </span>
               ) : null}
             </div>
-            <div className="mt-3 flex flex-wrap items-center gap-3">
-              <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2">
-                <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-500">
-                  5h Remaining
-                </div>
-                <div className="mt-1 text-sm font-medium text-slate-100">
-                  {isRateLimitsLoading && !rateLimits
-                    ? "Loading..."
-                    : rateLimits?.fiveHour
-                      ? `${rateLimits.fiveHour.remainingPercent}%`
-                      : "Unavailable"}
-                </div>
-                {rateLimits?.fiveHour ? (
-                  <div className="mt-1 text-[11px] text-slate-500">
-                    {formatRateLimitReset(rateLimits.fiveHour.resetsAt)}
-                  </div>
-                ) : null}
-              </div>
-              <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2">
-                <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-500">
-                  Weekly Remaining
-                </div>
-                <div className="mt-1 text-sm font-medium text-slate-100">
-                  {isRateLimitsLoading && !rateLimits
-                    ? "Loading..."
-                    : rateLimits?.weekly
-                      ? `${rateLimits.weekly.remainingPercent}%`
-                      : "Unavailable"}
-                </div>
-                {rateLimits?.weekly ? (
-                  <div className="mt-1 text-[11px] text-slate-500">
-                    {formatRateLimitReset(rateLimits.weekly.resetsAt)}
-                  </div>
-                ) : null}
-              </div>
-            </div>
           </div>
         </div>
       </header>
@@ -356,7 +306,7 @@ export function ThreadView({
         </div>
       ) : null}
 
-      <div className="relative z-10 flex flex-1 flex-col">
+      <div className="relative z-10 flex min-h-0 flex-1 flex-col">
         <EventStream
           activeActionId={activeActionId}
           entries={thread?.timeline ?? []}
@@ -365,11 +315,16 @@ export function ThreadView({
           threadId={thread?.thread.threadId ?? null}
         />
         <PromptInput
+          canCommitAndPush={Boolean(thread)}
           disabled={!thread}
           canStop={Boolean(activeTurn)}
+          isCommitting={isCommitting}
+          isRateLimitsLoading={isRateLimitsLoading}
           isRunning={isThreadActive}
           isStopping={isStopping}
           isSending={isSending}
+          rateLimits={rateLimits}
+          onCommitAndPush={onCommitAndPush}
           onSend={onSend}
           onStop={
             activeTurn
