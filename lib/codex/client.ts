@@ -12,11 +12,13 @@ import {
   type CodexInteractionResponseResultMessage,
   type CodexInterruptResultMessage,
   type CloudToAgentMessage,
+  type RateLimitsResultMessage,
   type ThreadGetResultMessage,
   type ThreadsListResultMessage,
 } from "./agent-protocol";
 import { CodexApiError } from "./errors";
 import type { CodexClientEvent } from "./events";
+import type { CodexRateLimits } from "./remote";
 import type { CodexThread, ThreadResumeResponse, ThreadStartResponse, TurnStartResponse } from "./protocol";
 
 type PendingRequest = {
@@ -33,7 +35,7 @@ type AgentConnection = {
   remoteAddress: string | null;
 };
 
-const CODEX_CLIENT_VERSION = 4;
+const CODEX_CLIENT_VERSION = 6;
 const REQUEST_TIMEOUT_MS = 30_000;
 const WEB_SOCKET_OPEN = 1;
 
@@ -151,6 +153,18 @@ export class CodexClient {
         response,
       }),
     );
+  }
+
+  async getRateLimits(): Promise<CodexRateLimits> {
+    const response = await this.sendRequest<RateLimitsResultMessage>(
+      "rate_limits_get",
+      (requestId) => ({
+        type: "rate_limits_get",
+        requestId,
+      }),
+    );
+
+    return response.rateLimits;
   }
 
   isAgentConnected(): boolean {
@@ -278,6 +292,7 @@ export class CodexClient {
       case "codex_command_result":
       case "codex_interrupt_result":
       case "codex_interaction_response_result":
+      case "rate_limits_result":
         this.resolvePendingRequest(message.requestId, message);
         return;
       case "codex_event":
@@ -379,17 +394,18 @@ function hasCurrentCodexClientShape(value: unknown): value is CodexClient {
     return false;
   }
 
-    return (
-      typeof Reflect.get(value, "acceptConnection") === "function" &&
-      typeof Reflect.get(value, "startThread") === "function" &&
-      typeof Reflect.get(value, "listThreads") === "function" &&
-      typeof Reflect.get(value, "getThread") === "function" &&
-      typeof Reflect.get(value, "sendMessage") === "function" &&
-      typeof Reflect.get(value, "interruptTurn") === "function" &&
-      typeof Reflect.get(value, "respondToInteraction") === "function" &&
-      typeof Reflect.get(value, "subscribeToEvents") === "function"
-    );
-  }
+  return (
+    typeof Reflect.get(value, "acceptConnection") === "function" &&
+    typeof Reflect.get(value, "startThread") === "function" &&
+    typeof Reflect.get(value, "listThreads") === "function" &&
+    typeof Reflect.get(value, "getThread") === "function" &&
+    typeof Reflect.get(value, "sendMessage") === "function" &&
+    typeof Reflect.get(value, "interruptTurn") === "function" &&
+    typeof Reflect.get(value, "respondToInteraction") === "function" &&
+    typeof Reflect.get(value, "getRateLimits") === "function" &&
+    typeof Reflect.get(value, "subscribeToEvents") === "function"
+  );
+}
 
 export function getCodexClient(): CodexClient {
   const existing = globalThis.__codexClient__;

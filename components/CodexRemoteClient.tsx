@@ -11,6 +11,7 @@ import {
 
 import type {
   CodexInteractionResponsePayload,
+  CodexRateLimits,
   CodexSseEnvelope,
   CodexThreadDetail,
   CodexThreadSummary,
@@ -38,6 +39,12 @@ type ThreadResponse = {
   ok: boolean;
   thread?: CodexThreadSummary;
   timeline?: CodexTimelineEntry[];
+  error?: string;
+};
+
+type RateLimitsResponse = {
+  ok: boolean;
+  rateLimits?: CodexRateLimits;
   error?: string;
 };
 
@@ -77,9 +84,11 @@ export function CodexRemoteClient() {
   const [isUnlocking, setIsUnlocking] = useState(false);
   const [isLoadingThreads, setIsLoadingThreads] = useState(true);
   const [isLoadingThread, setIsLoadingThread] = useState(false);
+  const [isLoadingRateLimits, setIsLoadingRateLimits] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [activeActionId, setActiveActionId] = useState<string | null>(null);
+  const [rateLimits, setRateLimits] = useState<CodexRateLimits | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [liveConnectionState, setLiveConnectionState] = useState<
     "connecting" | "live" | "reconnecting"
@@ -94,8 +103,16 @@ export function CodexRemoteClient() {
   const activeDetail = activeThreadId ? details[activeThreadId] ?? null : null;
   const deferredActiveDetail = useDeferredValue(activeDetail);
   const connectionState = activeThreadId ? liveConnectionState : "idle";
+  const latestCompletedTurnId = activeDetail
+    ? [...activeDetail.timeline]
+        .reverse()
+        .find((entry) => entry.kind === "turn_completed")?.id ?? null
+    : null;
   const handleInitialLoad = useEffectEvent(() => {
     void loadAuthStatus();
+  });
+  const handleRateLimitsRefresh = useEffectEvent(() => {
+    void loadRateLimits();
   });
 
   function lockClient(message?: string) {
@@ -107,6 +124,7 @@ export function CodexRemoteClient() {
       setActiveThreadId(null);
       setLiveConnectionState("connecting");
       setAuthState("locked");
+      setRateLimits(null);
     });
     setError(message ?? null);
     setIsLoadingThreads(false);
@@ -227,13 +245,48 @@ export function CodexRemoteClient() {
     }
   }
 
+  async function loadRateLimits(): Promise<void> {
+    setIsLoadingRateLimits(true);
+
+    try {
+      const response = await fetch("/api/codex/rate-limits", {
+        cache: "no-store",
+      });
+
+      if (response.status === 401) {
+        lockClient("Enter your access token to continue.");
+        return;
+      }
+
+      const payload = (await response.json()) as RateLimitsResponse;
+
+      if (!response.ok || !payload.ok || !payload.rateLimits) {
+        throw new Error(payload.error ?? "Failed to load Codex rate limits.");
+      }
+
+      startTransition(() => {
+        setRateLimits(payload.rateLimits ?? null);
+      });
+    } catch (loadError) {
+      const message =
+        loadError instanceof Error
+          ? loadError.message
+          : "Failed to load Codex rate limits.";
+      setError(message);
+    } finally {
+      setIsLoadingRateLimits(false);
+    }
+  }
+
   async function openThread(threadId: string): Promise<void> {
     setError(null);
     setActiveActionId(null);
     setIsStopping(false);
+    setRateLimits(null);
     setActiveThreadId(threadId);
     setLiveConnectionState("connecting");
     await fetchThreadDetail(threadId);
+    await loadRateLimits();
   }
 
   async function sendPrompt(input: string): Promise<void> {
@@ -445,6 +498,14 @@ export function CodexRemoteClient() {
   }, [activeThreadId]);
 
   useEffect(() => {
+    if (!activeThreadId || !latestCompletedTurnId) {
+      return;
+    }
+
+    handleRateLimitsRefresh();
+  }, [activeThreadId, latestCompletedTurnId]);
+
+  useEffect(() => {
     activeStreamRef.current?.close();
     activeStreamRef.current = null;
 
@@ -569,16 +630,19 @@ export function CodexRemoteClient() {
       connectionState={connectionState}
       error={error}
       isLoading={isLoadingThread && deferredActiveDetail === null}
+      isRateLimitsLoading={isLoadingRateLimits}
       isStopping={isStopping}
       isSending={isSending}
       onBack={() => {
         setActiveActionId(null);
         setIsStopping(false);
+        setRateLimits(null);
         setActiveThreadId(null);
       }}
       onResolveInteraction={resolveInteraction}
       onSend={sendPrompt}
       onStop={stopTurn}
+      rateLimits={rateLimits}
       thread={deferredActiveDetail}
     />
   );

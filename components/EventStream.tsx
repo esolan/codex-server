@@ -13,6 +13,7 @@ import type { CodexTimelineEntry } from "@/lib/codex/remote";
 import { EventItem } from "./EventItem";
 
 type EventStreamProps = {
+  threadId: string | null;
   entries: CodexTimelineEntry[];
   isLoading: boolean;
   activeActionId: string | null;
@@ -73,13 +74,16 @@ function getEntryScrollSignature(entry: CodexTimelineEntry): string {
 }
 
 export function EventStream({
+  threadId,
   entries,
   isLoading,
   activeActionId,
   onResolveInteraction,
 }: EventStreamProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
   const shouldStickToBottomRef = useRef(true);
+  const hasInitialScrollRef = useRef(false);
   const previousLastEntryIdRef = useRef<string | null>(null);
   const deferredEntries = useDeferredValue(entries);
   const visibleEntries = useMemo(
@@ -90,16 +94,22 @@ export function EventStream({
   const scrollSignature = lastVisibleEntry ? getEntryScrollSignature(lastVisibleEntry) : "empty";
 
   const scrollToLatest = useEffectEvent((behavior: ScrollBehavior) => {
-    const container = containerRef.current;
-    if (!container) {
+    const end = endRef.current;
+    if (!end) {
       return;
     }
 
-    container.scrollTo({
-      top: container.scrollHeight,
+    end.scrollIntoView({
+      block: "end",
       behavior,
     });
   });
+
+  useLayoutEffect(() => {
+    shouldStickToBottomRef.current = true;
+    hasInitialScrollRef.current = false;
+    previousLastEntryIdRef.current = null;
+  }, [threadId]);
 
   useLayoutEffect(() => {
     if (!shouldStickToBottomRef.current) {
@@ -107,10 +117,15 @@ export function EventStream({
     }
 
     const nextLastEntryId = lastVisibleEntry?.id ?? null;
-    const behavior = previousLastEntryIdRef.current === nextLastEntryId ? "auto" : "smooth";
+    const behavior = hasInitialScrollRef.current
+      ? previousLastEntryIdRef.current === nextLastEntryId
+        ? "auto"
+        : "smooth"
+      : "auto";
     previousLastEntryIdRef.current = nextLastEntryId;
     const frame = window.requestAnimationFrame(() => {
       scrollToLatest(behavior);
+      hasInitialScrollRef.current = true;
     });
 
     return () => {
@@ -153,6 +168,7 @@ export function EventStream({
             />
           ))
         )}
+        <div ref={endRef} aria-hidden className="h-px w-full" />
       </div>
     </div>
   );

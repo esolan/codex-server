@@ -113,6 +113,20 @@ export type CodexInteractionResponsePayload =
       answers: Record<string, string[]>;
     };
 
+export type CodexRateLimitWindow = {
+  label: "5h" | "Weekly";
+  usedPercent: number;
+  remainingPercent: number;
+  resetsAt: number | null;
+  windowDurationMins: number | null;
+};
+
+export type CodexRateLimits = {
+  updatedAt: number;
+  fiveHour: CodexRateLimitWindow | null;
+  weekly: CodexRateLimitWindow | null;
+};
+
 export type CodexThreadSummary = {
   threadId: string;
   title: string;

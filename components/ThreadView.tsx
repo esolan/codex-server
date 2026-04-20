@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import type {
   CodexInteractionResponsePayload,
+  CodexRateLimits,
   CodexThreadDetail,
 } from "@/lib/codex/remote";
 
@@ -15,6 +16,7 @@ type ThreadViewProps = {
   connectionState: "idle" | "connecting" | "live" | "reconnecting";
   error: string | null;
   isLoading: boolean;
+  isRateLimitsLoading: boolean;
   isStopping: boolean;
   isSending: boolean;
   onBack: () => void;
@@ -24,6 +26,7 @@ type ThreadViewProps = {
   ) => Promise<void>;
   onSend: (input: string) => Promise<void>;
   onStop: (turnId: string) => Promise<void>;
+  rateLimits: CodexRateLimits | null;
   thread: CodexThreadDetail | null;
 };
 
@@ -166,17 +169,37 @@ function findLastCompletedTurnDuration(thread: CodexThreadDetail | null): number
   return null;
 }
 
+function formatRateLimitReset(resetsAt: number | null): string {
+  if (!resetsAt) {
+    return "Reset unknown";
+  }
+
+  const now = Date.now();
+  const remainingMs = Math.max(0, resetsAt - now);
+  const totalMinutes = Math.ceil(remainingMs / 60_000);
+
+  if (totalMinutes >= 60) {
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return minutes > 0 ? `Resets in ${hours}h ${minutes}m` : `Resets in ${hours}h`;
+  }
+
+  return `Resets in ${Math.max(1, totalMinutes)}m`;
+}
+
 export function ThreadView({
   activeActionId,
   connectionState,
   error,
   isLoading,
+  isRateLimitsLoading,
   isStopping,
   isSending,
   onBack,
   onResolveInteraction,
   onSend,
   onStop,
+  rateLimits,
   thread,
 }: ThreadViewProps) {
   const threadSummary = thread?.thread ?? null;
@@ -259,6 +282,42 @@ export function ThreadView({
                 </span>
               ) : null}
             </div>
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2">
+                <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-500">
+                  5h Remaining
+                </div>
+                <div className="mt-1 text-sm font-medium text-slate-100">
+                  {isRateLimitsLoading && !rateLimits
+                    ? "Loading..."
+                    : rateLimits?.fiveHour
+                      ? `${rateLimits.fiveHour.remainingPercent}%`
+                      : "Unavailable"}
+                </div>
+                {rateLimits?.fiveHour ? (
+                  <div className="mt-1 text-[11px] text-slate-500">
+                    {formatRateLimitReset(rateLimits.fiveHour.resetsAt)}
+                  </div>
+                ) : null}
+              </div>
+              <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2">
+                <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-500">
+                  Weekly Remaining
+                </div>
+                <div className="mt-1 text-sm font-medium text-slate-100">
+                  {isRateLimitsLoading && !rateLimits
+                    ? "Loading..."
+                    : rateLimits?.weekly
+                      ? `${rateLimits.weekly.remainingPercent}%`
+                      : "Unavailable"}
+                </div>
+                {rateLimits?.weekly ? (
+                  <div className="mt-1 text-[11px] text-slate-500">
+                    {formatRateLimitReset(rateLimits.weekly.resetsAt)}
+                  </div>
+                ) : null}
+              </div>
+            </div>
           </div>
         </div>
       </header>
@@ -303,6 +362,7 @@ export function ThreadView({
           entries={thread?.timeline ?? []}
           isLoading={isLoading}
           onResolveInteraction={onResolveInteraction}
+          threadId={thread?.thread.threadId ?? null}
         />
         <PromptInput
           disabled={!thread}

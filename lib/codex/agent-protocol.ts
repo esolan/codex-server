@@ -1,5 +1,6 @@
 import type { CodexClientEvent } from "./events";
 import type { CodexThread, CodexTurn, CodexThreadStatus } from "./protocol";
+import type { CodexRateLimits } from "./remote";
 
 export const AGENT_SOCKET_PATH = "/api/agent/socket";
 
@@ -76,6 +77,17 @@ export type CodexInteractionResponseResultMessage = {
   interactionId: string;
 };
 
+export type RateLimitsRequestMessage = {
+  type: "rate_limits_get";
+  requestId: string;
+};
+
+export type RateLimitsResultMessage = {
+  type: "rate_limits_result";
+  requestId: string;
+  rateLimits: CodexRateLimits;
+};
+
 export type CodexCommandResultMessage = {
   type: "codex_command_result";
   requestId: string;
@@ -101,7 +113,8 @@ export type CloudToAgentMessage =
   | ThreadGetRequestMessage
   | CodexCommand
   | CodexInterruptRequestMessage
-  | CodexInteractionResponseMessage;
+  | CodexInteractionResponseMessage
+  | RateLimitsRequestMessage;
 
 export type AgentToCloudMessage =
   | AgentConnectedMessage
@@ -110,6 +123,7 @@ export type AgentToCloudMessage =
   | CodexCommandResultMessage
   | CodexInterruptResultMessage
   | CodexInteractionResponseResultMessage
+  | RateLimitsResultMessage
   | CodexEvent
   | AgentErrorMessage;
 
@@ -179,6 +193,26 @@ function isCodexClientEvent(value: unknown): value is CodexClientEvent {
   return isRecord(value) && typeof value.type === "string" && typeof value.timestamp === "number";
 }
 
+function isCodexRateLimitWindow(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    (value.label === "5h" || value.label === "Weekly") &&
+    typeof value.usedPercent === "number" &&
+    typeof value.remainingPercent === "number" &&
+    (typeof value.resetsAt === "number" || value.resetsAt === null) &&
+    (typeof value.windowDurationMins === "number" || value.windowDurationMins === null)
+  );
+}
+
+function isCodexRateLimits(value: unknown): value is CodexRateLimits {
+  return (
+    isRecord(value) &&
+    typeof value.updatedAt === "number" &&
+    (value.fiveHour === null || isCodexRateLimitWindow(value.fiveHour)) &&
+    (value.weekly === null || isCodexRateLimitWindow(value.weekly))
+  );
+}
+
 export function parseAgentToCloudMessage(value: unknown): AgentToCloudMessage | null {
   if (!isRecord(value) || typeof value.type !== "string") {
     return null;
@@ -214,6 +248,10 @@ export function parseAgentToCloudMessage(value: unknown): AgentToCloudMessage | 
         typeof value.threadId === "string" &&
         typeof value.interactionId === "string"
         ? (value as CodexInteractionResponseResultMessage)
+        : null;
+    case "rate_limits_result":
+      return typeof value.requestId === "string" && isCodexRateLimits(value.rateLimits)
+        ? (value as RateLimitsResultMessage)
         : null;
     case "codex_event":
       return typeof value.threadId === "string" && isCodexClientEvent(value.event)
