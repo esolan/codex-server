@@ -47,7 +47,7 @@ type ThreadState = {
 };
 
 const THREAD_EVENT_BUFFER_SIZE = 250;
-const CODEX_SERVICE_VERSION = 4;
+const CODEX_SERVICE_VERSION = 5;
 const SUPPORTED_INTERACTION_DECISIONS = new Set<CodexInteractionDecision>([
   "accept",
   "acceptForSession",
@@ -56,12 +56,30 @@ const SUPPORTED_INTERACTION_DECISIONS = new Set<CodexInteractionDecision>([
 ]);
 
 export class CodexService {
-  private readonly client = getCodexClient();
   private readonly sessions = new Map<string, SessionState>();
   private readonly threads = new Map<string, ThreadState>();
+  private subscribedClient: ReturnType<typeof getCodexClient> | null = null;
+  private unsubscribeFromClient: (() => void) | null = null;
 
   constructor() {
-    this.client.subscribeToEvents((event) => {
+    this.ensureClientSubscription();
+  }
+
+  private getClient() {
+    this.ensureClientSubscription();
+    return getCodexClient();
+  }
+
+  private ensureClientSubscription(): void {
+    const client = getCodexClient();
+
+    if (this.subscribedClient === client) {
+      return;
+    }
+
+    this.unsubscribeFromClient?.();
+    this.subscribedClient = client;
+    this.unsubscribeFromClient = client.subscribeToEvents((event) => {
       this.routeEvent(event);
     });
   }
@@ -81,7 +99,7 @@ export class CodexService {
     let summaries: CodexThreadSummary[];
 
     try {
-      const threads = await this.client.listThreads();
+      const threads = await this.getClient().listThreads();
 
       summaries = threads
         .map((thread) => normalizeThreadSummary(thread))
@@ -117,7 +135,7 @@ export class CodexService {
   async getThread(sessionId: string, threadId: string): Promise<CodexThreadDetail> {
     const session = this.getOrCreateSession(sessionId);
     try {
-      const response = await this.client.getThread(threadId);
+      const response = await this.getClient().getThread(threadId);
       const summary = normalizeThreadSummary(response.thread);
       const timeline = normalizeThreadTimeline(response.thread);
       const state = this.getOrCreateThreadState(threadId);
@@ -153,7 +171,7 @@ export class CodexService {
       await this.getThread(sessionId, threadId);
     }
 
-    const response = await this.client.sendMessage(threadId, prompt);
+    const response = await this.getClient().sendMessage(threadId, prompt);
     session.activeThreadId = threadId;
     state.summary = {
       ...state.summary,
@@ -184,7 +202,7 @@ export class CodexService {
     const state = this.getOrCreateThreadState(threadId);
 
     session.activeThreadId = threadId;
-    await this.client.interruptTurn(threadId, turnId);
+    await this.getClient().interruptTurn(threadId, turnId);
 
     state.summary = {
       ...state.summary,
@@ -221,7 +239,7 @@ export class CodexService {
         nextAnswers[question.id] = answers;
       }
 
-      await this.client.respondToInteraction(threadId, requestId, {
+      await this.getClient().respondToInteraction(threadId, requestId, {
         type: "user_input",
         answers: nextAnswers,
       });
@@ -238,7 +256,7 @@ export class CodexService {
         throw new CodexApiError(400, "That decision is not available for this request.");
       }
 
-      await this.client.respondToInteraction(threadId, requestId, payload);
+      await this.getClient().respondToInteraction(threadId, requestId, payload);
     }
 
     session.activeThreadId = threadId;

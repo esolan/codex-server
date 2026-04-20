@@ -5,7 +5,7 @@ import type { NextRequest, NextResponse } from "next/server";
 
 import { CodexApiError } from "./errors";
 
-const APP_AUTH_COOKIE_NAME = "codex-app-auth";
+export const APP_AUTH_COOKIE_NAME = "codex-app-auth";
 const APP_AUTH_COOKIE_MAX_AGE = 60 * 60 * 12;
 
 const APP_AUTH_COOKIE_OPTIONS = {

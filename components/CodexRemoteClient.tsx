@@ -48,6 +48,16 @@ type RateLimitsResponse = {
   error?: string;
 };
 
+type StatusResponse = {
+  ok: boolean;
+  agent?: {
+    connected: boolean;
+    machineId?: string | null;
+    connectedAt?: number | null;
+  };
+  error?: string;
+};
+
 function upsertThreadList(
   current: CodexThreadSummary[],
   nextThread: CodexThreadSummary,
@@ -97,6 +107,8 @@ export function CodexRemoteClient() {
 
   const activeStreamRef = useRef<EventSource | null>(null);
   const initialThreadIdRef = useRef<string | null>(null);
+  const isRecoveringThreadRef = useRef(false);
+  const lastAgentConnectedRef = useRef<boolean | null>(null);
   const loadThreadListRef = useRef<
     ((options?: { preserveInitialLoading?: boolean }) => Promise<void>) | null
   >(null);
@@ -114,6 +126,35 @@ export function CodexRemoteClient() {
   });
   const handleRateLimitsRefresh = useEffectEvent(() => {
     void loadRateLimits();
+  });
+  const handleAgentStatusPoll = useEffectEvent(() => {
+    void loadAgentStatus();
+  });
+  const handleThreadListRefresh = useEffectEvent(() => {
+    void loadThreadList({ preserveInitialLoading: true });
+  });
+  const handleReconnectRetry = useEffectEvent(() => {
+    if (activeThreadId) {
+      if (isRecoveringThreadRef.current) {
+        return;
+      }
+
+      isRecoveringThreadRef.current = true;
+      setLiveConnectionState("connecting");
+      void (async () => {
+        try {
+          const recovered = await fetchThreadDetail(activeThreadId);
+          if (recovered) {
+            await loadRateLimits();
+          }
+        } finally {
+          isRecoveringThreadRef.current = false;
+        }
+      })();
+      return;
+    }
+
+    void loadThreadList({ preserveInitialLoading: true });
   });
 
   function lockClient(message?: string) {
@@ -185,12 +226,13 @@ export function CodexRemoteClient() {
         throw new Error(payload.error ?? "Failed to load Codex threads.");
       }
 
+      setError(null);
+
       startTransition(() => {
         setThreads(payload.threads ?? []);
       });
 
-      const desiredThreadId =
-        initialThreadIdRef.current ?? payload.activeThreadId ?? null;
+      const desiredThreadId = initialThreadIdRef.current;
 
       if (
         desiredThreadId &&
@@ -211,7 +253,7 @@ export function CodexRemoteClient() {
     }
   }
 
-  async function fetchThreadDetail(threadId: string) {
+  async function fetchThreadDetail(threadId: string): Promise<boolean> {
     setIsLoadingThread(true);
     setError(null);
 
@@ -222,7 +264,7 @@ export function CodexRemoteClient() {
 
       if (response.status === 401) {
         lockClient("Enter your access token to continue.");
-        return;
+        return false;
       }
 
       const payload = (await response.json()) as ThreadResponse;
@@ -231,16 +273,20 @@ export function CodexRemoteClient() {
         throw new Error(payload.error ?? "Failed to load the Codex thread.");
       }
 
+      setError(null);
+
       applyThreadDetail({
         thread: payload.thread,
         timeline: payload.timeline,
       });
+      return true;
     } catch (loadError) {
       const message =
         loadError instanceof Error
           ? loadError.message
           : "Failed to load the Codex thread.";
       setError(message);
+      return false;
     } finally {
       setIsLoadingThread(false);
     }
@@ -265,6 +311,10 @@ export function CodexRemoteClient() {
         throw new Error(payload.error ?? "Failed to load Codex rate limits.");
       }
 
+      setError((current) =>
+        current?.includes("No local Codex agent is connected") ? null : current,
+      );
+
       startTransition(() => {
         setRateLimits(payload.rateLimits ?? null);
       });
@@ -276,6 +326,71 @@ export function CodexRemoteClient() {
       setError(message);
     } finally {
       setIsLoadingRateLimits(false);
+    }
+  }
+
+  async function loadAgentStatus(): Promise<boolean> {
+    try {
+      const response = await fetch("/api/codex/status", {
+        cache: "no-store",
+      });
+
+      if (response.status === 401) {
+        lockClient("Enter your access token to continue.");
+        return false;
+      }
+
+      const payload = (await response.json()) as StatusResponse;
+
+      if (!response.ok || !payload.ok || !payload.agent) {
+        throw new Error(payload.error ?? "Failed to load Codex agent status.");
+      }
+
+      const isConnected = Boolean(payload.agent.connected);
+      const previousConnection = lastAgentConnectedRef.current;
+      lastAgentConnectedRef.current = isConnected;
+
+      if (!isConnected) {
+        if (activeThreadId) {
+          setLiveConnectionState("reconnecting");
+          setError((current) =>
+            current ?? "No local Codex agent is connected. Start the desktop agent and try again.",
+          );
+        }
+
+        return false;
+      }
+
+      if (previousConnection === false) {
+        setError((current) =>
+          current?.includes("No local Codex agent is connected") ? null : current,
+        );
+
+        if (activeThreadId) {
+          if (isRecoveringThreadRef.current) {
+            return true;
+          }
+
+          isRecoveringThreadRef.current = true;
+          setLiveConnectionState("connecting");
+
+          try {
+            await fetchThreadDetail(activeThreadId);
+            await loadRateLimits();
+          } finally {
+            isRecoveringThreadRef.current = false;
+          }
+        }
+      }
+
+      return true;
+    } catch (statusError) {
+      const message =
+        statusError instanceof Error
+          ? statusError.message
+          : "Failed to load Codex agent status.";
+      setError((current) => current ?? message);
+      return false;
     }
   }
 
@@ -527,6 +642,62 @@ export function CodexRemoteClient() {
   }, [activeThreadId, latestCompletedTurnId]);
 
   useEffect(() => {
+    if (authState !== "unlocked" || activeThreadId) {
+      return;
+    }
+
+    handleThreadListRefresh();
+    const interval = window.setInterval(() => {
+      handleThreadListRefresh();
+    }, 3000);
+
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [authState, activeThreadId]);
+
+  useEffect(() => {
+    if (authState !== "unlocked" || !error) {
+      return;
+    }
+
+    const isAgentReconnectError =
+      error.includes("No local Codex agent is connected") ||
+      error.includes("disconnected");
+
+    if (!isAgentReconnectError) {
+      return;
+    }
+
+    const immediateRetry = window.setTimeout(() => {
+      handleReconnectRetry();
+    }, 0);
+    const interval = window.setInterval(() => {
+      handleReconnectRetry();
+    }, 3000);
+
+    return () => {
+      window.clearTimeout(immediateRetry);
+      window.clearInterval(interval);
+    };
+  }, [authState, activeThreadId, error]);
+
+  useEffect(() => {
+    if (authState !== "unlocked" || !activeThreadId) {
+      return;
+    }
+
+    handleAgentStatusPoll();
+    const interval = window.setInterval(() => {
+      handleAgentStatusPoll();
+    }, 3000);
+
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [activeThreadId, authState]);
+
+  useEffect(() => {
     activeStreamRef.current?.close();
     activeStreamRef.current = null;
 
@@ -540,6 +711,9 @@ export function CodexRemoteClient() {
 
     source.onopen = () => {
       setLiveConnectionState("live");
+      setError((current) =>
+        current?.includes("No local Codex agent is connected") ? null : current,
+      );
     };
     source.onmessage = (event) => {
       try {

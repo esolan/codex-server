@@ -33,11 +33,15 @@ type AgentConnection = {
   machineId: string;
   connectedAt: number;
   remoteAddress: string | null;
+  isAlive: boolean;
+  heartbeatTimer: ReturnType<typeof setInterval> | null;
 };
 
-const CODEX_CLIENT_VERSION = 6;
+const CODEX_CLIENT_VERSION = 9;
 const REQUEST_TIMEOUT_MS = 30_000;
+const CONNECTION_WAIT_TIMEOUT_MS = 5_000;
 const WEB_SOCKET_OPEN = 1;
+const HEARTBEAT_INTERVAL_MS = 5_000;
 
 export class CodexClient {
   private readonly eventEmitter = new EventEmitter();
@@ -60,6 +64,9 @@ export class CodexClient {
   acceptConnection(socket: WebSocket, request: IncomingMessage): void {
     socket.on("message", (data, isBinary) => {
       this.handleSocketMessage(socket, data, isBinary);
+    });
+    socket.on("pong", () => {
+      this.handleSocketPong(socket);
     });
     socket.on("close", (code, reasonBuffer) => {
       this.handleSocketClose(socket, code, reasonBuffer.toString("utf8"));
@@ -171,8 +178,47 @@ export class CodexClient {
     return this.connection?.socket.readyState === WEB_SOCKET_OPEN;
   }
 
+  getConnectionSnapshot(): {
+    connected: boolean;
+    machineId: string | null;
+    connectedAt: number | null;
+  } {
+    return {
+      connected: this.isAgentConnected(),
+      machineId: this.connection?.machineId ?? null,
+      connectedAt: this.connection?.connectedAt ?? null,
+    };
+  }
+
   private emit(event: CodexClientEvent): void {
     this.eventEmitter.emit("event", event);
+  }
+
+  private async waitForConnection(timeoutMs = CONNECTION_WAIT_TIMEOUT_MS): Promise<boolean> {
+    if (this.isAgentConnected()) {
+      return true;
+    }
+
+    return new Promise<boolean>((resolve) => {
+      const handleEvent = (event: CodexClientEvent) => {
+        if (event.type === "process.status" && event.status === "ready") {
+          cleanup();
+          resolve(true);
+        }
+      };
+
+      const cleanup = () => {
+        clearTimeout(timeout);
+        this.eventEmitter.off("event", handleEvent);
+      };
+
+      const timeout = setTimeout(() => {
+        cleanup();
+        resolve(this.isAgentConnected());
+      }, timeoutMs);
+
+      this.eventEmitter.on("event", handleEvent);
+    });
   }
 
   private emitProcessStatus(
@@ -211,11 +257,45 @@ export class CodexClient {
     });
   }
 
+  private handleTransportFailure(socket: WebSocket, detail: string): void {
+    if (!this.connection || this.connection.socket !== socket) {
+      return;
+    }
+
+    this.clearHeartbeat(this.connection);
+    const machineId = this.connection.machineId;
+    this.connection = null;
+    this.rejectPendingRequests(detail);
+    this.emitProcessStatus(
+      "stopped",
+      `Desktop agent ${machineId} transport failed: ${detail}`,
+    );
+
+    try {
+      socket.terminate();
+    } catch {
+      return;
+    }
+  }
+
   private async sendRequest<TResult>(
     method: string,
     createMessage: (requestId: string) => CloudToAgentMessage,
+    allowRetry = true,
   ): Promise<TResult> {
-    const connection = this.connection;
+    let connection = this.connection;
+
+    if (!connection || connection.socket.readyState !== WEB_SOCKET_OPEN) {
+      const didConnect = await this.waitForConnection();
+      connection = this.connection;
+
+      if (!didConnect || !connection || connection.socket.readyState !== WEB_SOCKET_OPEN) {
+        throw new CodexApiError(
+          503,
+          "No local Codex agent is connected. Start the desktop agent and try again.",
+        );
+      }
+    }
 
     if (!connection || connection.socket.readyState !== WEB_SOCKET_OPEN) {
       throw new CodexApiError(
@@ -252,7 +332,19 @@ export class CodexClient {
 
         clearTimeout(pendingRequest.timeout);
         this.pendingRequests.delete(requestId);
-        reject(new Error(`Failed to send ${method} request to agent: ${error.message}`));
+        const sendError = new Error(
+          `Failed to send ${method} request to agent: ${error.message}`,
+        );
+        this.handleTransportFailure(connection.socket, sendError.message);
+
+        if (!allowRetry) {
+          reject(sendError);
+          return;
+        }
+
+        void this.sendRequest<TResult>(method, createMessage, false)
+          .then(resolve)
+          .catch(reject);
       });
     });
   }
@@ -305,6 +397,7 @@ export class CodexClient {
 
   private handleAgentConnected(socket: WebSocket, message: AgentConnectedMessage): void {
     if (this.connection && this.connection.socket !== socket) {
+      this.clearHeartbeat(this.connection);
       this.connection.socket.close(1012, "Superseded by a new agent connection.");
     }
 
@@ -313,7 +406,10 @@ export class CodexClient {
       machineId: message.machineId,
       connectedAt: Date.now(),
       remoteAddress: socket.url ?? null,
+      isAlive: true,
+      heartbeatTimer: null,
     };
+    this.startHeartbeat(this.connection);
 
     this.emitProcessStatus("ready", `Desktop agent ${message.machineId} is connected.`);
   }
@@ -336,11 +432,64 @@ export class CodexClient {
       return;
     }
 
+    this.clearHeartbeat(this.connection);
     const machineId = this.connection.machineId;
     this.connection = null;
     const detail = `Desktop agent ${machineId} disconnected (${code}${reason ? `: ${reason}` : ""}).`;
     this.rejectPendingRequests(detail);
     this.emitProcessStatus("stopped", detail);
+  }
+
+  private handleSocketPong(socket: WebSocket): void {
+    if (!this.connection || this.connection.socket !== socket) {
+      return;
+    }
+
+    this.connection.isAlive = true;
+  }
+
+  private startHeartbeat(connection: AgentConnection): void {
+    this.clearHeartbeat(connection);
+    connection.isAlive = true;
+    connection.heartbeatTimer = setInterval(() => {
+      if (!this.connection || this.connection.socket !== connection.socket) {
+        this.clearHeartbeat(connection);
+        return;
+      }
+
+      if (connection.socket.readyState !== WEB_SOCKET_OPEN) {
+        this.handleTransportFailure(connection.socket, "Agent websocket is no longer open.");
+        return;
+      }
+
+      if (!connection.isAlive) {
+        this.handleTransportFailure(connection.socket, "Agent websocket heartbeat timed out.");
+        return;
+      }
+
+      connection.isAlive = false;
+
+      try {
+        connection.socket.ping();
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.handleTransportFailure(
+          connection.socket,
+          `Agent websocket heartbeat failed: ${detail}`,
+        );
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    connection.heartbeatTimer.unref?.();
+  }
+
+  private clearHeartbeat(connection: AgentConnection | null): void {
+    if (!connection?.heartbeatTimer) {
+      return;
+    }
+
+    clearInterval(connection.heartbeatTimer);
+    connection.heartbeatTimer = null;
+    connection.isAlive = false;
   }
 
   private resolvePendingRequest(requestId: string, value: unknown): void {
@@ -403,6 +552,7 @@ function hasCurrentCodexClientShape(value: unknown): value is CodexClient {
     typeof Reflect.get(value, "interruptTurn") === "function" &&
     typeof Reflect.get(value, "respondToInteraction") === "function" &&
     typeof Reflect.get(value, "getRateLimits") === "function" &&
+    typeof Reflect.get(value, "getConnectionSnapshot") === "function" &&
     typeof Reflect.get(value, "subscribeToEvents") === "function"
   );
 }
